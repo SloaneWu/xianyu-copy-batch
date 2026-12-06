@@ -1,4 +1,4 @@
-// 配置加载：.env.example 提供全部默认值，.env 与进程环境变量依次覆盖。
+// 配置与路径边界校验：.env.example 提供全部默认值，.env 与进程环境变量依次覆盖。
 import { readFileSync, existsSync } from 'node:fs';
 import { parseEnv } from 'node:util';
 import { dirname, resolve, join } from 'node:path';
@@ -6,6 +6,28 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+export const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+/** 统一单段标识符校验（与 Python 端保持一致，拒绝 . / .. / 路径分隔符 / 控制字符） */
+export function assertSafeId(value, label = '标识符') {
+  const s = String(value ?? '').trim();
+  if (!SAFE_ID_RE.test(s)) {
+    throw new Error(`${label} "${value ?? ''}" 非法：仅允许字母数字开头，由字母、数字、下划线或短横线组成（1–64 字符）`);
+  }
+  return s;
+}
+
+/** 确保拼接后的子路径严格位于 baseDir 直接下级，阻断任何目录越界 */
+export function safeChildPath(baseDir, leafName, label = '文件名') {
+  const leaf = String(leafName ?? '').trim();
+  if (!leaf || leaf.startsWith('.') || /[/\\\0]/.test(leaf)) {
+    throw new Error(`${label} "${leafName ?? ''}" 含非法路径字符`);
+  }
+  const parent = resolve(baseDir);
+  const full = resolve(parent, leaf);
+  if (dirname(full) !== parent) throw new Error(`${label} "${leafName}" 越出目标目录边界`);
+  return full;
+}
 
 function readEnvFile(path) {
   return existsSync(path) ? parseEnv(readFileSync(path, 'utf8')) : {};
@@ -48,6 +70,8 @@ export function loadConfig(overrides = {}) {
     fetchTimeoutMs: int('FETCH_TIMEOUT_MS'),
     maxImages: int('MAX_IMAGES'),
     maxImageBytes: int('MAX_IMAGE_BYTES'),
+    maxHtmlBytes: Math.max(1024, int('MAX_HTML_BYTES')),
+    maxRedirects: int('MAX_REDIRECTS'),
     officialExcerptChars: int('OFFICIAL_EXCERPT_CHARS'),
     agentType: str('AGENT_TYPE'),
     agentModel: oneOf('AGENT_MODEL', ['flash_lite', 'flash', 'pro', 'inherit']),
@@ -73,15 +97,17 @@ export function loadConfig(overrides = {}) {
   });
 }
 
-/** 批次目录布局（单一来源） */
+/** 批次目录布局（单一来源，强制单段批次名校验） */
 export function batchPaths(cfg, batch) {
-  if (!/^[\w.-]+$/.test(batch || '')) throw new Error('批次名只能包含字母、数字、下划线、点和短横线');
-  const dir = join(cfg.dataDir, batch);
+  const safeBatch = assertSafeId(batch, '批次名');
+  const dir = safeChildPath(cfg.dataDir, safeBatch, '批次名');
   return {
     dir,
     products: join(dir, 'products.jsonl'),
     cache: join(dir, 'cache'),
     gen: join(dir, 'gen'),
+    mockGen: join(dir, 'mock_gen'),
+    reviewState: join(dir, 'review-state.json'),
     review: join(dir, 'review.csv'),
     drafts: join(dir, 'drafts'),
   };

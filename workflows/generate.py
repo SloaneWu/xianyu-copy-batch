@@ -1,10 +1,56 @@
-# Antigravity run_workflow 入口脚本：分块并行调度只读 research 子代理生成闲鱼 SEO 文案，并调用 node cli.mjs check 驱动有限次修正。
+# Antigravity run_workflow 入口脚本：分块并发调度只读 research 子代理生成闲鱼 SEO 文案，支持 mock_gen 物理隔离、输入指纹校验与原子写断点。
+import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+SPEC_FILES = (
+    "schema/seo_copy.schema.json",
+    "prompts/seo_agent.md",
+    "prompts/batch_adapter.md",
+    "prompts/repair.md",
+    "rules/banned_words.txt",
+    "rules/allow_words.txt",
+)
+
+
+def assert_safe_id(value, label="标识符"):
+    s = str(value if value is not None else "").strip()
+    if not SAFE_ID_RE.match(s):
+        raise ValueError(f'{label} "{value}" 非法：仅允许字母数字开头，由字母、数字、下划线或短横线组成（1–64 字符）')
+    return s
+
+
+def safe_child_path(base_dir, leaf_name, label="文件名"):
+    leaf = str(leaf_name if leaf_name is not None else "").strip()
+    if not leaf or leaf.startswith(".") or "/" in leaf or "\\" in leaf or "\0" in leaf:
+        raise ValueError(f'{label} "{leaf_name}" 含非法路径字符')
+    parent = Path(base_dir).resolve()
+    full = (parent / leaf).resolve()
+    if full.parent != parent:
+        raise ValueError(f'{label} "{leaf_name}" 越出目标目录边界')
+    return full
+
+
+def atomic_write_json(target_path, obj):
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".tmp-{os.getpid()}-{time.time_ns()}"
+    try:
+        tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def parse_env_file(path):
@@ -66,6 +112,51 @@ def load_settings(root, wf_args):
     }
 
 
+def compute_spec_digest(root, cfg):
+    h = hashlib.sha256()
+    for rel in SPEC_FILES:
+        h.update((rel + "\0").encode("utf-8"))
+        content = (root / rel).read_text(encoding="utf-8").replace("\r\n", "\n")
+        h.update((content + "\0").encode("utf-8"))
+    limits = ",".join(
+        str(cfg[k])
+        for k in (
+            "title_max_weighted",
+            "title_max_length",
+            "title_front_chars",
+            "title_count",
+            "sticker_count",
+            "sticker_max_chars",
+            "hashtag_min",
+            "hashtag_max",
+            "keyword_min",
+            "keyword_max",
+        )
+    )
+    h.update(f"limits:{limits}".encode("utf-8"))
+    return h.hexdigest()
+
+
+def compute_input_fingerprint(product, spec_digest):
+    local_hashes = []
+    for p_str in product.get("local_images") or []:
+        p = Path(p_str)
+        if p.exists() and p.is_file():
+            local_hashes.append(hashlib.sha256(p.read_bytes()).hexdigest())
+        else:
+            local_hashes.append(f"missing:{p_str}")
+    payload = {
+        "image_urls": product.get("image_urls") or [],
+        "local_image_sha256s": local_hashes,
+        "name": product.get("name") or "",
+        "official_excerpt": product.get("official_excerpt") or "",
+        "product_url": product.get("product_url") or "",
+        "spec_digest": spec_digest,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def run_node_check(root, copy_obj, data_dir):
     env = dict(os.environ)
     env["DATA_DIR"] = str(data_dir)
@@ -108,6 +199,8 @@ def build_product_brief(product):
 def mock_turn(product, mode, round_idx):
     if mode == "agent_error":
         raise RuntimeError("模拟子代理超时或拒绝响应")
+    if mode == "bad_schema":
+        return {"broken": True}
     name = product["name"]
     base = {
         "facts": {
@@ -145,16 +238,24 @@ def mock_turn(product, mode, round_idx):
 
 
 wf_args = args if "args" in globals() and isinstance(args, dict) else {}
-batch = wf_args.get("batch")
-if not batch:
+raw_batch = wf_args.get("batch")
+if not raw_batch:
     raise ValueError("请在 Args 中传入 batch（例如 {'batch': 'project-1'}）")
 
+batch = assert_safe_id(raw_batch, "批次名")
 ROOT = resolve_root(wf_args)
 CFG = load_settings(ROOT, wf_args)
-BATCH_DIR = CFG["data_dir"] / batch
+SPEC_DIGEST = compute_spec_digest(ROOT, CFG)
+BATCH_DIR = safe_child_path(CFG["data_dir"], batch, "批次名")
 PRODUCTS_PATH = BATCH_DIR / "products.jsonl"
-GEN_DIR = BATCH_DIR / "gen"
-GEN_DIR.mkdir(parents=True, exist_ok=True)
+
+force = bool(wf_args.get("force", False))
+mock = bool(wf_args.get("mock", False))
+mock_modes = wf_args.get("mock_modes") or {}
+
+# mock 产物物理隔离到 mock_gen/，绝不污染正式 gen/
+OUT_DIR = (BATCH_DIR / "mock_gen") if mock else (BATCH_DIR / "gen")
+OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 if not PRODUCTS_PATH.exists():
     raise FileNotFoundError(f"未找到 {PRODUCTS_PATH}，请先运行 node cli.mjs fetch --batch {batch} ...")
@@ -170,33 +271,38 @@ limit = wf_args.get("limit")
 if limit is not None:
     all_products = all_products[: int(limit)]
 
-force = bool(wf_args.get("force", False))
-mock = bool(wf_args.get("mock", False))
-mock_modes = wf_args.get("mock_modes") or {}
-
 todo = []
 skipped_ok = 0
 for prod in all_products:
-    sid = str(prod["source_id"])
-    existing_file = GEN_DIR / f"{sid}.json"
+    sid = assert_safe_id(prod.get("source_id"), "source_id")
+    fp = compute_input_fingerprint(prod, SPEC_DIGEST)
+    existing_file = safe_child_path(OUT_DIR, f"{sid}.json", "生成结果文件")
     if not force and existing_file.exists():
         try:
             existing = json.loads(existing_file.read_text(encoding="utf-8"))
-            if existing.get("status") == "ok":
+            gen_str = str(existing.get("generator") or "")
+            valid_gen = mock or (gen_str and not gen_str.startswith("mock"))
+            if (
+                existing.get("status") == "ok"
+                and existing.get("input_fingerprint") == fp
+                and valid_gen
+                and isinstance(existing.get("copy"), dict)
+            ):
                 skipped_ok += 1
                 continue
         except Exception:
             pass
-    todo.append(prod)
+    todo.append((prod, fp))
 
-log(f"批次 {batch}: 共 {len(all_products)} 件，跳过已完成(ok) {skipped_ok} 件，本次待处理 {len(todo)} 件 (mock={mock})")
+log(f"批次 {batch}: 共 {len(all_products)} 件，跳过指纹匹配的已完成(ok) {skipped_ok} 件，本次待处理 {len(todo)} 件 (mock={mock})")
 
 
-async def process_one(product):
-    sid = str(product["source_id"])
+async def process_one(entry):
+    product, fp = entry
+    sid = assert_safe_id(product["source_id"], "source_id")
     started = time.monotonic()
     rounds = 0
-    last_copy = None
+    last_valid_copy = None
     last_check = None
     worker = None
     generator_tag = "mock" if mock else f"antigravity-workflow:{CFG['agent_type']}:{CFG['agent_model']}"
@@ -209,6 +315,8 @@ async def process_one(product):
                 model=CFG["agent_model"],
             )
         prompt = build_product_brief(product)
+        status = "failed"
+        error_msg = None
         for round_idx in range(CFG["max_repair"] + 1):
             rounds += 1
             if mock:
@@ -218,33 +326,41 @@ async def process_one(product):
                 raw_copy = await worker(prompt, schema=COPY_SCHEMA)
 
             checked = run_node_check(ROOT, raw_copy, CFG["data_dir"])
-            last_copy = checked["copy"]
+            has_schema_err = any(v.get("code") == "SCHEMA" for v in checked["violations"])
+            if not has_schema_err:
+                last_valid_copy = checked["copy"]
             last_check = {"violations": checked["violations"], "warnings": checked["warnings"]}
+
             if not checked["violations"]:
                 status = checked["status"]
                 break
             if round_idx < CFG["max_repair"]:
                 viol_lines = "\n".join(f"- [{v['code']}] {v['field']}: {v['detail']}" for v in checked["violations"])
                 prompt = REPAIR_TEMPLATE.format(violations=viol_lines, **CFG)
-            else:
+            elif last_valid_copy is not None:
                 status = "needs_review"
+            else:
+                status = "failed"
+                error_msg = "生成结果未通过 Schema 校验: " + "；".join(v["detail"] for v in checked["violations"])
 
         result = {
             "source_id": sid,
             "status": status,
-            "copy": last_copy,
+            "input_fingerprint": fp,
+            "copy": last_valid_copy,
             "check": last_check,
             "rounds": rounds,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "generator": generator_tag,
-            "error": None,
+            "error": error_msg,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
     except Exception as exc:
         result = {
             "source_id": sid,
             "status": "failed",
-            "copy": last_copy,
+            "input_fingerprint": fp,
+            "copy": last_valid_copy,
             "check": last_check,
             "rounds": max(1, rounds),
             "duration_ms": int((time.monotonic() - started) * 1000),
@@ -256,7 +372,8 @@ async def process_one(product):
         if worker is not None:
             del worker
 
-    (GEN_DIR / f"{sid}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    dest = safe_child_path(OUT_DIR, f"{sid}.json", "生成结果文件")
+    atomic_write_json(dest, result)
     log(f"  [{result['status']}] #{sid} rounds={result['rounds']} ({result['duration_ms']}ms)" + (f" err={result['error']}" if result["error"] else ""))
     return {"source_id": sid, "status": result["status"], "rounds": result["rounds"]}
 
@@ -271,6 +388,7 @@ for start_i in range(0, len(todo), CFG["chunk"]):
 summary = {
     "batch": batch,
     "mock": mock,
+    "output_dir": str(OUT_DIR),
     "total": len(all_products),
     "skipped_ok": skipped_ok,
     "processed": len(outcomes),

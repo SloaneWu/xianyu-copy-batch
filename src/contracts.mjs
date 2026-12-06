@@ -1,56 +1,58 @@
-// 数据契约：JSDoc 类型 + 零依赖的手写校验器。各节点只通过这些结构交换数据。
-
-/**
- * @typedef {Object} ProductInput  来自青森国贸 sources.list 的商品（货源）
- * @property {string} source_id
- * @property {string} project_id
- * @property {string} name
- * @property {number|null} price_jpy        采购单价，仅内部参考，不进入提示词
- * @property {string|null} product_url      官网/货源链接
- * @property {string[]} image_urls          远程图片（发布时使用）
- * @property {string[]} local_images        已下载到批次 cache 的图片（给子代理看）
- * @property {string|null} official_excerpt 官网页面摘要
- * @property {string[]} enrich_errors
- */
-
-/**
- * @typedef {Object} SeoCopy  子代理交付结构，对应 schema/seo_copy.schema.json
- * @property {{brand_or_ip:string, official_name:string, spec:string, official_price:string, event:string}} facts
- * @property {{suggestion:string, attributes:string[]}} category
- * @property {string[]} cover_stickers
- * @property {{intent:'precise'|'scarcity'|'scene', text:string}[]} titles
- * @property {string} body
- * @property {string[]} hashtags
- * @property {{core:string[], slang:string[], longtail:string[]}} keywords
- * @property {string[]} uncertain_points
- * @property {string[]} risk_flags
- */
-
-/**
- * @typedef {Object} Issue
- * @property {string} code
- * @property {string} field
- * @property {string} detail
- */
-
-/**
- * @typedef {Object} GenResult  gen/<source_id>.json：生成器与下游之间唯一的契约
- * @property {string} source_id
- * @property {'ok'|'needs_review'|'failed'} status
- * @property {SeoCopy|null} copy
- * @property {{violations:Issue[], warnings:Issue[]}|null} check
- * @property {number} rounds
- * @property {number} duration_ms
- * @property {string} generator
- * @property {string|null} error
- * @property {string} created_at
- */
+// 数据契约：JSDoc 类型、零依赖手写校验器及生成输入指纹计算（与 Python 端完全一致）。
+import { createHash } from 'node:crypto';
+import { readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { assertSafeId } from './config.mjs';
 
 export const GEN_STATUSES = ['ok', 'needs_review', 'failed'];
 export const TITLE_INTENTS = ['precise', 'scarcity', 'scene'];
 
+const SPEC_FILES = [
+  'schema/seo_copy.schema.json',
+  'prompts/seo_agent.md',
+  'prompts/batch_adapter.md',
+  'prompts/repair.md',
+  'rules/banned_words.txt',
+  'rules/allow_words.txt',
+];
+
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isStrArray = v => Array.isArray(v) && v.every(x => typeof x === 'string');
+
+export function sha256Hex(data) {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+/** 计算提示词、Schema、词表与定量规则阈值的联合摘要 */
+export function computeSpecDigest(root, cfg) {
+  const h = createHash('sha256');
+  for (const rel of SPEC_FILES) {
+    h.update(rel + '\0');
+    h.update(readFileSync(join(root, rel), 'utf8').replace(/\r\n/g, '\n') + '\0');
+  }
+  const limits = [
+    cfg.titleMaxWeighted, cfg.titleMaxLength, cfg.titleFrontChars, cfg.titleCount,
+    cfg.stickerCount, cfg.stickerMaxChars, cfg.hashtagMin, cfg.hashtagMax, cfg.keywordMin, cfg.keywordMax,
+  ].join(',');
+  h.update(`limits:${limits}`);
+  return h.digest('hex');
+}
+
+/** 计算单个商品的输入指纹（涵盖品名、链接、远程图列表、本地缓存图字节哈希、官网摘要与规则版本） */
+export function computeInputFingerprint(product, specDigest) {
+  const localHashes = (product.local_images || []).map(p =>
+    existsSync(p) ? sha256Hex(readFileSync(p)) : `missing:${p}`
+  );
+  const canonical = JSON.stringify({
+    image_urls: product.image_urls || [],
+    local_image_sha256s: localHashes,
+    name: product.name || '',
+    official_excerpt: product.official_excerpt || '',
+    product_url: product.product_url || '',
+    spec_digest: specDigest,
+  });
+  return sha256Hex(canonical);
+}
 
 /** 结构校验（与 JSON Schema 对齐）。返回错误描述列表，空数组表示通过。 */
 export function validateSeoCopy(copy) {
@@ -96,28 +98,38 @@ export function normalizeSeoCopy(copy) {
   };
 }
 
-/** 校验写入 gen/ 的结果结构 */
+/** 校验写入 gen/ 或 mock_gen/ 的结果结构 */
 export function validateGenResult(r) {
   const errors = [];
   if (!isObj(r)) return ['结果必须是对象'];
-  if (typeof r.source_id !== 'string' || !r.source_id) errors.push('source_id 缺失');
+  try { assertSafeId(r.source_id, 'source_id'); } catch (e) { errors.push(e.message); }
   if (!GEN_STATUSES.includes(r.status)) errors.push(`status 必须是 ${GEN_STATUSES.join('/')}`);
+  if (typeof r.input_fingerprint !== 'string' || !/^[0-9a-f]{16,64}$/.test(r.input_fingerprint))
+    errors.push('input_fingerprint 缺失或格式非法');
   if (r.status !== 'failed') {
     const e = validateSeoCopy(r.copy);
     if (e.length) errors.push(`copy 结构错误：${e.join('；')}`);
+  } else if (r.copy != null) {
+    const e = validateSeoCopy(r.copy);
+    if (e.length) errors.push(`failed 状态下附带的 copy 结构错误：${e.join('；')}`);
   }
   for (const k of ['rounds', 'duration_ms']) if (!Number.isInteger(r[k]) || r[k] < 0) errors.push(`${k} 必须是非负整数`);
-  if (typeof r.generator !== 'string') errors.push('generator 必须是字符串');
+  if (typeof r.generator !== 'string' || !r.generator) errors.push('generator 必须是非空字符串');
   return errors;
 }
 
-/** 把 sources.list 返回的 products 行映射为 ProductInput（未补充 enrich 字段） */
+/** 把 sources.list 返回的 products 行映射为 ProductInput（校验 source_id 与 project_id 边界） */
 export function toProductInput(row) {
-  if (!isObj(row) || row.id == null || typeof row.name !== 'string') throw new Error('sources.list 行缺少 id 或 name');
+  if (!isObj(row) || row.id == null || typeof row.name !== 'string' || !row.name.trim())
+    throw new Error('sources.list 行缺少有效 id 或 name');
+  const source_id = assertSafeId(row.id, 'source_id');
+  const project_id = row.project_id == null || String(row.project_id).trim() === ''
+    ? ''
+    : assertSafeId(row.project_id, 'project_id');
   const urls = Array.isArray(row.image_urls) && row.image_urls.length ? row.image_urls : (row.image_url ? [row.image_url] : []);
   return {
-    source_id: String(row.id),
-    project_id: row.project_id == null ? '' : String(row.project_id),
+    source_id,
+    project_id,
     name: row.name.trim(),
     price_jpy: typeof row.price_jpy === 'number' ? row.price_jpy : null,
     product_url: row.product_url || null,

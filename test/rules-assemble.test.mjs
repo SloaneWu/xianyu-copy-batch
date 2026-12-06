@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ROOT, loadConfig } from '../src/config.mjs';
 import { weightedLength, loadWordLists, findBanned, findContacts, checkCopy, checkListing } from '../src/nodes/rules.mjs';
-import { loadCommonTemplate, assembleContent, buildDraft } from '../src/nodes/assemble.mjs';
+import { loadCommonTemplate, assembleContent, buildDraft, buildLinkPayload } from '../src/nodes/assemble.mjs';
 
 const cfg = loadConfig();
 const lists = loadWordLists(ROOT);
@@ -55,8 +55,8 @@ test('标题加权长度与表情符号边界', () => {
 
   const tooLong = checkCopy(sampleCopy({
     titles: [
-      { intent: 'precise', text: '碧蓝档案' + '汉'.repeat(27) }, // 31 汉字 = 62
-      { intent: 'scarcity', text: '碧蓝档案' + 'A'.repeat(53) }, // 61 字符
+      { intent: 'precise', text: '碧蓝档案' + '汉'.repeat(27) },
+      { intent: 'scarcity', text: '碧蓝档案' + 'A'.repeat(53) },
       { intent: 'scene', text: '碧蓝档案优香立牌🔥' },
     ],
   }), cfg, lists);
@@ -89,35 +89,49 @@ test('checkCopy 规范化、占位警告与 risk_flags 强制复核', () => {
   assert.equal(risky.status, 'needs_review');
 });
 
-test('assembleContent 拼接通用细节并通过草稿校验、拦截残留占位与缺价', () => {
+test('buildDraft 校验批次归属、图片归属、残留占位与绑定模板转换', () => {
   const common = loadCommonTemplate(ROOT);
   assert.equal(findBanned(common, lists).length, 0);
   assert.equal(findContacts(common).length, 0);
 
   const normalized = checkCopy(sampleCopy(), cfg, lists).copy;
   const rawContent = assembleContent(normalized.body, common, normalized.hashtags);
-  assert.ok(rawContent.includes('默认发极兔'));
-  assert.ok(rawContent.endsWith('#碧蓝档案 #早濑优香 #蔚蓝档案周边 #日谷'));
+  const product = {
+    source_id: '101',
+    project_id: '7',
+    image_urls: ['https://img.example.com/1.jpg', 'https://img.example.com/2.jpg'],
+  };
+
+  // 货源已移出批次（product=null）必须拒绝
+  const missingProd = buildDraft({ source_id: '101', project_id: '7' }, null, cfg, lists);
+  assert.ok(missingProd.errors[0].includes('不在当前批次'));
 
   // 未清除 [待填] 且未填售价时必须被拦截
   const blocked = buildDraft({
     source_id: '101', project_id: '7', title_1: normalized.titles[0].text, content: rawContent,
     images: 'https://img.example.com/1.jpg', user_name: 'shop_a', channel_cat_id: 'cat_1',
     price_yuan: '', express_fee_yuan: '0', stock: '2',
-  }, null, cfg, lists);
+  }, product, cfg, lists);
   assert.ok(blocked.errors.some(e => e.includes('售价')));
   assert.ok(blocked.errors.some(e => e.includes('PLACEHOLDER_LEFT')));
 
-  // 人工补齐占位与售价后通过
+  // 人工补齐占位与售价后通过，并产出带 _template 标记的绑定模板
   const cleanContent = rawContent.replace('[待填：如 全新未拆]', '全新未拆');
   assert.equal(checkListing(normalized.titles[0].text, cleanContent, cfg, lists).length, 0);
   const ok = buildDraft({
     source_id: '101', project_id: '7', chosen_title: normalized.titles[1].text, content: cleanContent,
-    images: 'https://img.example.com/1.jpg|https://img.example.com/2.jpg',
+    images: 'https://img.example.com/2.jpg|https://img.example.com/1.jpg',
     user_name: 'shop_a', channel_cat_id: 'cat_1', price_yuan: '89.5', express_fee_yuan: '0', stock: '2',
-  }, null, cfg, lists);
+  }, product, cfg, lists);
   assert.deepEqual(ok.errors, []);
   assert.equal(ok.draft.price_yuan, 89.5);
-  assert.equal(ok.draft.images.length, 2);
-  assert.deepEqual(ok.link, { project_id: '7', source_ids: ['101'] });
+  assert.equal(ok.linkTemplate._template, true);
+  assert.equal(ok.linkTemplate.goofish_product_id, null);
+
+  assert.throws(() => buildLinkPayload(ok.linkTemplate, ''), /无效 goofish_product_id/);
+  assert.deepEqual(buildLinkPayload(ok.linkTemplate, '99887766'), {
+    project_id: '7',
+    goofish_product_id: '99887766',
+    source_ids: ['101'],
+  });
 });

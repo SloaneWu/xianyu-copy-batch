@@ -2,88 +2,94 @@
 
 基于青森国贸（`aomori-International`）已有货源数据与 Antigravity `run_workflow` 只读子代理的**闲鱼商品 SEO 标题/详情批量生成工具**。
 
-- **零第三方依赖**：确定性管线基于 Node.js 22.16+ 原生模块（`node:util`、`node:test`、`fetch`）。
-- **与青森国贸仓库解耦**：只通过子进程只读调用 `aomori-ops.mjs sources.list` 及本地离线预检 `goofish.create`（不传 `--apply`，不在青森仓库写任何文件）。
-- **确定性代码优先**：AI 只负责识图、检索圈内俗称并按 Schema 输出结构化文案；字数（加权 ≤60 且总长 ≤60）、违禁词、站外导流、通用发货模板拼接、断点续跑与上架字段校验全部由确定性代码完成。
+- **零第三方依赖**：确定性管线基于 Node.js 22.16+ 原生模块（`node:util`、`node:test`、`node:dns`、`fetch`）。
+- **与青森国贸仓库解耦**：只通过子进程只读调用 `aomori-ops.mjs sources.list` 及本地离线预检 `goofish.create` / `goofish.link`（不传 `--apply`，不在青森仓库写任何文件）。
+- **跨轮次强一致保障**：
+  - `review-state.json` 独立持久化人工编辑（含未批准行的手改正文、售价、选定标题）与批准快照；`--limit` 缩批导出再恢复不会丢失历史复核记录。
+  - 上游换图或重生成默认标题/正文后，`export` 自动清空过期的 `approve=Y` 要求重审；`drafts/` 每轮通过临时目录**整目录原子替换**，撤批或移出批次的旧草稿绝不残留。
+  - `mock=True` 产物物理隔离在 `mock_gen/`，正式 `gen/` 额外校验商品图文+提示词+规则联合指纹 `input_fingerprint` 后才断点跳过。
+  - 素材抓取校验每次重定向与 DNS 公网地址（防 SSRF），图片与网页均按流式字节上限读取并按 URL 哈希缓存。
 
 ## 目录结构
 
 ```text
 xianyu-copy-batch/
 ├── .env.example              # 全部配置项及默认值模板（本地覆盖请复制为 .env）
-├── cli.mjs                   # 确定性管线入口：fetch | check | export | drafts | status
+├── cli.mjs                   # 确定性管线入口：fetch | check | export | drafts | link-payload | status
 ├── schema/
 │   └── seo_copy.schema.json  # 子代理 finish 工具强校验 JSON Schema
 ├── src/
-│   ├── config.mjs            # .env.example + .env + 环境变量解析
-│   ├── contracts.mjs         # 数据契约校验与规范化（ProductInput / SeoCopy / GenResult）
-│   ├── store.mjs             # JSONL、gen 断点文件与多行 RFC4180 CSV（保留人工编辑列）
-│   ├── sources/aomori.mjs    # 青森国贸 CLI 子进程封装（只读取数 + 本地离线预检）
+│   ├── config.mjs            # 配置解析 + 单段标识符与目录越界防护
+│   ├── contracts.mjs         # 数据契约校验、规范化与输入指纹计算
+│   ├── store.mjs             # 原子写文件、整目录替换、review-state.json 与多行 RFC4180 CSV
+│   ├── sources/aomori.mjs    # 青森国贸 CLI 子进程封装（只读取数 + create/link 本地离线预检）
 │   └── nodes/
-│       ├── enrich.mjs        # 商品图缓存下载 + 官网页面摘要提取（兼容 UTF-8 / Shift_JIS）
+│       ├── enrich.mjs        # 公网安全抓取 + 流式字节上限 + URL 哈希缓存 + Shift_JIS/UTF-8 摘要
 │       ├── rules.mjs         # 标题加权长度、违禁词/白名单、导流联系方式、标签与词数校验
-│       └── assemble.mjs      # AI 正文 + templates/common.md + #话题标签拼接与草稿构造
+│       └── assemble.mjs      # AI 正文 + templates/common.md + #话题标签拼接、草稿与绑定构造
 ├── workflows/
 │   └── generate.py           # Antigravity run_workflow 分块并发 + 规则驱动有限修正闭环
-├── prompts/
-│   ├── seo_agent.md          # 闲鱼 SEO 文案优化 Agent 核心规则
-│   ├── batch_adapter.md      # 无人值守批处理覆盖规则
-│   └── repair.md             # 规则校验不通过时的定向修正提示词
-├── templates/
-│   └── common.md             # 固定追加到每条商品详情末尾的回国与快递包装说明
-├── rules/
-│   ├── banned_words.txt      # 极限词 / 站外导流 / 假货敏感词 / 低价诱导词
-│   └── allow_words.txt       # 合法组合白名单（如“第一弹”“第一时间”）
-└── test/                     # node:test 自动化测试与样例 fixture
+├── prompts/                  # seo_agent.md | batch_adapter.md | repair.md
+├── templates/common.md       # 固定追加到每条商品详情末尾的回国与快递包装说明
+├── rules/                    # banned_words.txt | allow_words.txt
+└── test/                     # 默认完全离线的回归测试 + 青森宿主机可选集成测试
 ```
 
 ## 快速开始
 
 ### 1. 前置准备（首次一次）
 
-在青森国贸仓库登录业务 CLI（本工具不读取、不接触你的账号密码）：
+在青森国贸仓库登录业务 CLI（本工具不接触账号密码）：
 
 ```bash
 cd ~/aomori-International
 node scripts/aomori-ops.mjs login
 ```
 
-按需在当前项目根目录创建 `.env`（覆盖 `.env.example` 中的默认值，如默认发布店铺 `DEFAULT_USER_NAME`、默认运费 `DEFAULT_EXPRESS_FEE_YUAN`）。
-
-### 2. 四步批量工作流
+### 2. 批处理全流程
 
 ```bash
-# 阶段 A：拉取指定项目的货源并缓存商品图与官网摘要（离线调试可用 --fixture test/fixtures/sample_sources.json --skip-enrich）
-node cli.mjs fetch --batch project-12 --project 12
+# 阶段 A：拉取指定项目的货源并缓存商品图与官网摘要
+node cli.mjs fetch --batch project-48 --project 48
 
 # 阶段 B：在 Antigravity 对话中调用 run_workflow 执行 workflows/generate.py
-# 参数示例：Args={"batch": "project-12"}（已生成为 ok 的商品会自动跳过，支持随时中断续跑）
+# 参数示例：Args={"batch": "project-48"}（仅当商品素材与规则指纹完全未变且已 ok 时才跳过）
 
-# 阶段 C：合成通用发货模板，导出带 UTF-8 BOM 的人工复核表 data/project-12/review.csv
-node cli.mjs export --batch project-12
+# 阶段 C：合成通用发货模板，导出带 UTF-8 BOM 的人工复核表 data/project-48/review.csv
+node cli.mjs export --batch project-48
 ```
 
-用 Excel / Numbers 打开 `data/project-12/review.csv`：
-- 从 `title_1..3` 中挑一条填入 `chosen_title`（留空则默认取 `title_1`），或直接修改；
-- 将 `content` 中的 `[待填：...]` / `[待核实]` 替换为真实信息；
-- 填入必填项 `price_yuan`（售价，严禁 AI 估价）、`channel_cat_id`（闲鱼类目 ID）、`user_name`（发布店铺，若已在 `.env` 配默认值可留空）；
-- 核对无误的行将 `approve` 填为 `Y` 并保存（再次运行 `export` 不会覆盖已填写的人工列）。
+用 Excel / Numbers 打开 `data/project-48/review.csv`：
+- 从 `title_1..3` 中挑一条填入 `chosen_title`（留空则采用当前 `title_1`），或直接改写；
+- 将 `content` 中的 `[待填：...]` / `[待核实]` 替换为真实信息（即使暂未标 `approve=Y`，再次 `export` 也会保留你的手改正文；清空单元格可恢复生成正文）；
+- 填写必填项 `price_yuan`（售价）、`channel_cat_id`（闲鱼类目 ID）、`user_name`（发布店铺，可在 `.env` 配 `DEFAULT_USER_NAME`）；
+- 核对无误的行将 `approve` 填为 `Y` 并保存。
 
 ```bash
-# 阶段 D：为 approve=Y 的行生成草稿并调用青森 CLI 本地预检（不联网、不上架）
-node cli.mjs drafts --batch project-12
+# 阶段 D：原子重建 data/project-48/drafts/ 并调用青森 goofish.create 本地离线预检
+node cli.mjs drafts --batch project-48
 ```
 
-预检通过后，`data/project-12/drafts/<source_id>.json`（`goofish.create` 输入）与 `<source_id>.link.json`（`goofish.link` 货源绑定输入）即准备就绪，待回国发货前按批次授权上架。
+通过预检的商品会生成：
+- `drafts/<source_id>.json`：可直接传给青森 `goofish.create` 的草稿。
+- `drafts/<source_id>.link-template.json`：待补全闲鱼商品 ID 的货源绑定模板。
 
-## 本地测试
+回国正式创建闲鱼商品拿到返回的 `product_id` 后，可生成并通过青森 `goofish.link` 本地预检的正式绑定输入：
 
 ```bash
-node --test test/*.test.mjs
+node cli.mjs link-payload --batch project-48 --source-id 599 --goofish-product-id 8800123456
+# 产出已通过预检的 data/project-48/drafts/599.link.json
+```
+
+## 测试命令
+
+```bash
+# 默认全量测试（使用内置青森 CLI 替身，不依赖宿主机外部仓库与网络）
+npm test
 ```
 
 ## 扩展切入点
 
-- **修改固定发货/快递说明**：直接编辑 `templates/common.md`，重新执行 `export` 即可刷新未批准商品。
-- **增删违禁词或放行词**：编辑 `rules/banned_words.txt` 或 `rules/allow_words.txt`（如二次元官方再贩需放开“复刻”，从 `banned_words.txt` 移除该行即可）。
-- **未来切换外部大模型 API**：`data/<batch>/gen/<source_id>.json` 是生成层与下游的唯一契约（定义见 `src/contracts.mjs` 的 `validateGenResult`）。新增任意模型脚本只需产出同结构 JSON，`check / export / drafts` 无需改动。
+- **修改固定发货/快递说明**：编辑 `templates/common.md` 后执行 `export`（此前依赖默认正文的已批准行会自动标记重审）。
+- **增删违禁词或放行词**：编辑 `rules/banned_words.txt` 或 `rules/allow_words.txt`（规则变更会自动触发 `input_fingerprint` 更新）。
+- **切换外部大模型 API**：按 `src/contracts.mjs` 的 `validateGenResult` 契约原子写入 `data/<batch>/gen/<source_id>.json` 即可无缝复用下游全部命令。

@@ -1,4 +1,4 @@
-// 青森国贸 CLI 薄封装：只通过子进程读取 sources.list 或执行 goofish.create 本地离线预览，绝不写入青森仓库。
+// 青森国贸 CLI 薄封装：只通过子进程读取 sources.list 或执行 goofish.create / goofish.link 本地离线预览。
 import { spawn } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -42,7 +42,7 @@ export function runAomoriCli(cfg, action, payload = {}) {
   });
 }
 
-/** 读取货源列表（支持 --fixture 本地 JSON 离线验证） */
+/** 读取货源列表（支持 --fixture 本地 JSON 离线验证，校验无重复 source_id） */
 export async function fetchProducts(cfg, { projectId = null, fixturePath = null, limit = null } = {}) {
   let rows;
   if (fixturePath) {
@@ -56,12 +56,25 @@ export async function fetchProducts(cfg, { projectId = null, fixturePath = null,
     rows = res.result;
   }
   const products = rows.map(toProductInput);
-  return limit != null && limit > 0 ? products.slice(0, limit) : products;
+  const sliced = limit != null && limit > 0 ? products.slice(0, limit) : products;
+  const seen = new Set();
+  for (const p of sliced) {
+    if (seen.has(p.source_id)) throw new Error(`货源列表存在重复 source_id: ${p.source_id}`);
+    seen.add(p.source_id);
+  }
+  return sliced;
 }
 
-/** 调用 goofish.create 默认本地预览模式（无 --apply，不联网、不写库、不落日志） */
+/** 调用 goofish.create 默认本地预览模式（无 --apply，不联网、不写库） */
 export async function previewGoofishDraft(cfg, draft) {
   const res = await runAomoriCli(cfg, 'goofish.create', draft);
+  if (res.mode !== 'preview') throw new Error(`预期 preview 模式，实际返回 ${res.mode}`);
+  return res.payload;
+}
+
+/** 调用 goofish.link 默认本地预览模式，验证绑定请求体符合青森契约 */
+export async function previewGoofishLink(cfg, linkPayload) {
+  const res = await runAomoriCli(cfg, 'goofish.link', linkPayload);
   if (res.mode !== 'preview') throw new Error(`预期 preview 模式，实际返回 ${res.mode}`);
   return res.payload;
 }
