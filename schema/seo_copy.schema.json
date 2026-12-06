@@ -1,0 +1,51 @@
+{
+  "type": "object",
+  "required": ["facts", "category", "cover_stickers", "titles", "body", "hashtags", "keywords", "uncertain_points", "risk_flags"],
+  "properties": {
+    "facts": {
+      "type": "object",
+      "description": "从图片、官网摘要和公开检索中核实的商品事实；未查实的写 [待核实]",
+      "required": ["brand_or_ip", "official_name", "spec", "official_price", "event"],
+      "properties": {
+        "brand_or_ip": { "type": "string" },
+        "official_name": { "type": "string" },
+        "spec": { "type": "string", "description": "型号/规格/尺寸/包含物" },
+        "official_price": { "type": "string", "description": "官方定价，未查实写 [待核实]" },
+        "event": { "type": "string", "description": "活动/联名/限定信息，没有则为空字符串" }
+      }
+    },
+    "category": {
+      "type": "object",
+      "required": ["suggestion", "attributes"],
+      "properties": {
+        "suggestion": { "type": "string", "description": "推荐的闲鱼类目路径" },
+        "attributes": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "cover_stickers": { "type": "array", "items": { "type": "string" }, "description": "首图贴纸短文案" },
+    "titles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["intent", "text"],
+        "properties": {
+          "intent": { "type": "string", "enum": ["precise", "scarcity", "scene"] },
+          "text": { "type": "string" }
+        }
+      }
+    },
+    "body": { "type": "string", "description": "详情正文：首行钩子 + 参数清单 + 信任与想要钩子；不含发货段和话题标签" },
+    "hashtags": { "type": "array", "items": { "type": "string" } },
+    "keywords": {
+      "type": "object",
+      "required": ["core", "slang", "longtail"],
+      "properties": {
+        "core": { "type": "array", "items": { "type": "string" } },
+        "slang": { "type": "array", "items": { "type": "string" } },
+        "longtail": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "uncertain_points": { "type": "array", "items": { "type": "string" } },
+    "risk_flags": { "type": "array", "items": { "type": "string" } }
+  }
+}

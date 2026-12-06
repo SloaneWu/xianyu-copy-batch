@@ -1,0 +1,13 @@
+{
+  "name": "xianyu-copy-batch",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Batch Xianyu (Goofish) SEO title & listing copy generator backed by Aomori sources and Antigravity workflows",
+  "type": "module",
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
