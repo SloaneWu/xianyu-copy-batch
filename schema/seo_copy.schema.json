@@ -1,9 +1,11 @@
 {
   "type": "object",
+  "additionalProperties": false,
   "required": ["facts", "category", "cover_stickers", "titles", "body", "hashtags", "keywords", "uncertain_points", "risk_flags"],
   "properties": {
     "facts": {
       "type": "object",
+      "additionalProperties": false,
       "description": "从图片、官网摘要和公开检索中核实的商品事实；未查实的写 [待核实]",
       "required": ["brand_or_ip", "official_name", "spec", "official_price", "event"],
       "properties": {
@@ -16,6 +18,7 @@
     },
     "category": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["suggestion", "attributes"],
       "properties": {
         "suggestion": { "type": "string", "description": "推荐的闲鱼类目路径" },
@@ -27,6 +30,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["intent", "text"],
         "properties": {
           "intent": { "type": "string", "enum": ["precise", "scarcity", "scene"] },
@@ -38,6 +42,7 @@
     "hashtags": { "type": "array", "items": { "type": "string" } },
     "keywords": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["core", "slang", "longtail"],
       "properties": {
         "core": { "type": "array", "items": { "type": "string" } },

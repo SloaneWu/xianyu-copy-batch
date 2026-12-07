@@ -1,10 +1,13 @@
-// 持久化层：原子文件写入、整目录原子替换、容错断点读取、review-state.json 跨轮次状态与 RFC4180 CSV。
+// 持久化层：原子文件写入、整目录原子替换、容错断点读取、review-state.json 跨轮次状态与防公式注入 RFC4180 CSV。
 import {
-  readFileSync, writeFileSync, readdirSync, mkdirSync, renameSync, rmSync, unlinkSync, existsSync,
+  readFileSync, writeFileSync, readdirSync, mkdirSync, renameSync, rmSync, unlinkSync, existsSync, lstatSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { assertSafeId, safeChildPath } from './config.mjs';
 import { validateGenResult } from './contracts.mjs';
+
+const FORMULA_WRITE_RE = /^'*(?:[\t\r\n ]*[=+\-@]|[\t\r])/;
+const FORMULA_READ_RE = /^'+(?:[\t\r\n ]*[=+\-@]|[\t\r])/;
 
 export function ensureDir(dir) {
   mkdirSync(dir, { recursive: true });
@@ -14,15 +17,20 @@ function uniqueSuffix() {
   return `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-/** 临时文件 + 原子重命名，防止半截文件落盘 */
+/** 临时文件 + 原子重命名，防止半截文件落盘且拒绝符号链接目标 */
 export function writeFileAtomic(targetPath, content) {
-  const dir = dirname(resolve(targetPath));
+  const fullTarget = resolve(targetPath);
+  const targetStat = lstatSync(fullTarget, { throwIfNoEntry: false });
+  if (targetStat?.isSymbolicLink()) {
+    throw new Error(`目标文件不允许为符号链接: ${targetPath}`);
+  }
+  const dir = dirname(fullTarget);
   ensureDir(dir);
   const tmp = join(dir, `.tmp-${uniqueSuffix()}`);
   try {
     if (Buffer.isBuffer(content)) writeFileSync(tmp, content);
     else writeFileSync(tmp, content, 'utf8');
-    renameSync(tmp, targetPath);
+    renameSync(tmp, fullTarget);
   } catch (err) {
     try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ }
     throw err;
@@ -32,6 +40,10 @@ export function writeFileAtomic(targetPath, content) {
 /** 先在同级临时目录构建完整新内容，成功后原子替换整个目标目录（含空目录场景） */
 export async function replaceDirAtomic(targetDir, populateFn) {
   const fullTarget = resolve(targetDir);
+  const targetStat = lstatSync(fullTarget, { throwIfNoEntry: false });
+  if (targetStat?.isSymbolicLink()) {
+    throw new Error(`目标目录不允许为符号链接: ${targetDir}`);
+  }
   const parent = dirname(fullTarget);
   ensureDir(parent);
   const staging = join(parent, `.staging-${uniqueSuffix()}`);
@@ -39,16 +51,16 @@ export async function replaceDirAtomic(targetDir, populateFn) {
   ensureDir(staging);
   try {
     await populateFn(staging);
-    if (existsSync(fullTarget)) renameSync(fullTarget, backup);
+    if (lstatSync(fullTarget, { throwIfNoEntry: false })) renameSync(fullTarget, backup);
     try {
       renameSync(staging, fullTarget);
     } catch (swapErr) {
-      if (existsSync(backup) && !existsSync(fullTarget)) {
+      if (lstatSync(backup, { throwIfNoEntry: false }) && !lstatSync(fullTarget, { throwIfNoEntry: false })) {
         try { renameSync(backup, fullTarget); } catch { /* ignore */ }
       }
       throw swapErr;
     }
-    if (existsSync(backup)) rmSync(backup, { recursive: true, force: true });
+    if (lstatSync(backup, { throwIfNoEntry: false })) rmSync(backup, { recursive: true, force: true });
   } catch (err) {
     rmSync(staging, { recursive: true, force: true });
     throw err;
@@ -60,10 +72,18 @@ export function writeJsonl(path, rows) {
 }
 
 export function readJsonl(path) {
-  if (!existsSync(path)) return [];
-  return readFileSync(path, 'utf8').split(/\r?\n/).filter(Boolean).map((line, i) => {
-    try { return JSON.parse(line); } catch (e) { throw new Error(`${path}:${i + 1} JSON 解析失败: ${e.message}`); }
-  });
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) return [];
+  if (st.isSymbolicLink()) throw new Error(`JSONL 文件不允许为符号链接: ${path}`);
+  const out = [];
+  const lines = readFileSync(path, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    try { out.push(JSON.parse(trimmed)); }
+    catch (e) { throw new Error(`${path}:${i + 1} JSON 解析失败: ${e.message}`); }
+  }
+  return out;
 }
 
 export function writeGenResult(genDir, result) {
@@ -74,10 +94,14 @@ export function writeGenResult(genDir, result) {
   writeFileAtomic(dest, JSON.stringify(result, null, 2) + '\n');
 }
 
-/** 逐条校验读取生成结果；单件损坏时降级为对应 source_id 的 failed 记录，不阻断整批导出 */
+/** 逐条校验读取生成结果；单件 JSON 损坏时降级为对应 source_id 的 failed 记录，不阻断整批导出 */
 export function readGenResults(genDir) {
   const map = new Map();
-  if (!existsSync(genDir)) return map;
+  const dirStat = lstatSync(genDir, { throwIfNoEntry: false });
+  if (!dirStat) return map;
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`生成结果目录非法或为符号链接: ${genDir}`);
+  }
   for (const name of readdirSync(genDir)) {
     if (!name.endsWith('.json') || name.startsWith('.')) continue;
     const fileSid = name.slice(0, -5);
@@ -119,38 +143,64 @@ export function isApprovedFlag(val) {
   return /^(y|yes|1|true)$/i.test(String(val ?? '').trim());
 }
 
+/** 表格公式注入防护（双向无损双射：写出时加前导单引号，读回时精准剥离） */
+export function sanitizeFormulaCell(value) {
+  const s = value == null ? '' : String(value);
+  return FORMULA_WRITE_RE.test(s) ? `'${s}` : s;
+}
+
+export function unsanitizeFormulaCell(value) {
+  const s = value == null ? '' : String(value);
+  return FORMULA_READ_RE.test(s) ? s.slice(1) : s;
+}
+
 export function readReviewState(path) {
-  if (!existsSync(path)) return { version: 1, items: {} };
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) return { version: 1, exported_ids: [], items: {} };
+  if (st.isSymbolicLink()) throw new Error(`复核状态文件不允许为符号链接: ${path}`);
   const parsed = JSON.parse(readFileSync(path, 'utf8'));
-  return { version: 1, items: parsed?.items && typeof parsed.items === 'object' ? parsed.items : {} };
+  return {
+    version: 1,
+    exported_ids: Array.isArray(parsed?.exported_ids) ? parsed.exported_ids.map(String) : [],
+    items: parsed?.items && typeof parsed.items === 'object' && !Array.isArray(parsed.items) ? parsed.items : {},
+  };
 }
 
 export function writeReviewState(path, state) {
-  writeFileAtomic(path, JSON.stringify({ version: 1, items: state.items || {} }, null, 2) + '\n');
+  writeFileAtomic(path, JSON.stringify({
+    version: 1,
+    exported_ids: Array.isArray(state?.exported_ids) ? state.exported_ids : [],
+    items: state?.items || {},
+  }, null, 2) + '\n');
 }
 
 /**
- * 将当前 review.csv 中的人工修改合并回持久化的 review-state.json（不在本次 CSV 中的商品记录原样保留）。
- * 通过与上次导出的 baseline 比对，精准识别未批准行的手改正文/图片，以及批准时的草稿要素快照。
+ * 将当前 review.csv 中的人工修改合并回持久化的 review-state.json。
+ * - 不在本次 exported_ids 但在历史 items 中的商品（如 fetch --limit 缩批）原样保留；
+ * - 曾出现在上次 exported_ids 却被人工从 CSV 删除的行，自动清除旧批准锁防止静默复活。
  */
-export function syncCsvIntoReviewState(csvRows, state) {
-  const items = { ...(state?.items || {}) };
+export function syncCsvIntoReviewState(csvRows, state, fallbackBaselines = null) {
+  const items = structuredClone(state?.items || {});
+  const seenInCsv = new Set();
+
   for (const rawRow of csvRows) {
     const rawSid = String(rawRow.source_id ?? '').trim();
     if (!rawSid) continue;
     const sid = assertSafeId(rawSid, 'CSV source_id');
+    seenInCsv.add(sid);
     const prev = items[sid] || { baseline: null, human: {}, approval_lock: null };
     const base = prev.baseline;
+    const refBase = base || fallbackBaselines?.[sid] || null;
 
-    const csvContent = String(rawRow.content ?? '').replace(/\r\n/g, '\n').trim();
+    const csvContent = String(rawRow.content ?? '').replace(/\r\n?/g, '\n').trim();
     const csvImages = String(rawRow.images ?? '').trim();
 
     const customContent = csvContent === ''
       ? null
-      : (!base || csvContent !== base.content ? csvContent : null);
+      : (refBase ? (csvContent !== refBase.content ? csvContent : null) : (isApprovedFlag(rawRow.approve) ? csvContent : null));
     const customImages = csvImages === ''
       ? null
-      : (!base || csvImages !== base.images ? csvImages : null);
+      : (refBase ? (csvImages !== refBase.images ? csvImages : null) : (isApprovedFlag(rawRow.approve) ? csvImages : null));
 
     const human = {
       chosen_title: String(rawRow.chosen_title ?? '').trim(),
@@ -165,18 +215,35 @@ export function syncCsvIntoReviewState(csvRows, state) {
     };
 
     const finalTitle = String(human.chosen_title || rawRow.title_1 || '').trim();
-    const approval_lock = human.approve === 'Y'
+    const effectiveImages = csvImages || refBase?.images || '';
+    const approval_lock = base && human.approve === 'Y'
       ? {
           project_id: String(rawRow.project_id ?? '').trim(),
           final_title: finalTitle,
           content: csvContent,
-          images: csvImages,
+          images: effectiveImages,
         }
       : null;
 
     items[sid] = { baseline: base, human, approval_lock };
   }
-  return { version: 1, items };
+
+  const prevExported = Array.isArray(state?.exported_ids) ? state.exported_ids.map(String) : [];
+  for (const sid of prevExported) {
+    if (!seenInCsv.has(sid) && items[sid]) {
+      items[sid] = {
+        ...items[sid],
+        human: { ...(items[sid].human || {}), approve: '' },
+        approval_lock: null,
+      };
+    }
+  }
+
+  return {
+    version: 1,
+    exported_ids: prevExported.filter(sid => seenInCsv.has(sid)),
+    items,
+  };
 }
 
 function escapeCell(value) {
@@ -190,41 +257,113 @@ export function toCsv(headers, rows) {
   return '\uFEFF' + lines.join('\r\n') + '\r\n';
 }
 
-/** RFC 4180 CSV 解析（支持引号内多行文本与转义双引号） */
-export function parseCsv(raw) {
-  const text = raw.replace(/^\uFEFF/, '');
+function parseCsvRecords(raw) {
+  const text = String(raw ?? '').replace(/^\uFEFF/, '');
   const records = [];
-  let row = [], cell = '', inQuotes = false;
+  let row = [], cell = '', inQuotes = false, cellStart = true, afterQuotes = false;
+
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (inQuotes) {
       if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; }
-      else if (ch === '"') inQuotes = false;
+      else if (ch === '"') { inQuotes = false; afterQuotes = true; }
       else cell += ch;
-    } else if (ch === '"') {
+      continue;
+    }
+    if (afterQuotes && ch !== ',' && ch !== '\r' && ch !== '\n') {
+      throw new Error('CSV 格式错误：闭合双引号后存在未分隔字符');
+    }
+    if (ch === '"') {
+      if (!cellStart) throw new Error('CSV 格式错误：未加引号的单元格内不能包含双引号');
       inQuotes = true;
+      cellStart = false;
     } else if (ch === ',') {
-      row.push(cell); cell = '';
+      row.push(cell);
+      cell = '';
+      cellStart = true;
+      afterQuotes = false;
     } else if (ch === '\r' || ch === '\n') {
       if (ch === '\r' && text[i + 1] === '\n') i++;
-      row.push(cell); cell = '';
-      if (row.length > 1 || row[0] !== '') records.push(row);
+      row.push(cell);
+      cell = '';
+      cellStart = true;
+      afterQuotes = false;
+      if (!row.every(c => c.trim() === '')) records.push(row);
       row = [];
     } else {
       cell += ch;
+      cellStart = false;
     }
   }
+
   if (inQuotes) throw new Error('CSV 格式错误：存在未闭合的双引号');
-  if (cell !== '' || row.length) { row.push(cell); records.push(row); }
+  if (cell !== '' || afterQuotes || row.length) {
+    row.push(cell);
+    if (!row.every(c => c.trim() === '')) records.push(row);
+  }
+  return records;
+}
+
+/** 严格 RFC 4180 CSV 解析（支持引号内多行文本、转义双引号、自动跳过空白空行） */
+export function parseCsv(raw) {
+  const records = parseCsvRecords(raw);
   if (!records.length) return [];
   const [headers, ...body] = records;
-  return body.map(vals => Object.fromEntries(headers.map((h, idx) => [h, vals[idx] ?? ''])));
+  return body.map((vals, rowIdx) => {
+    if (vals.length > headers.length && vals.slice(headers.length).some(v => v.trim() !== '')) {
+      throw new Error(`CSV 第 ${rowIdx + 2} 行列数 (${vals.length}) 超出表头列数 (${headers.length})`);
+    }
+    return Object.fromEntries(headers.map((h, idx) => [h, vals[idx] ?? '']));
+  });
 }
 
 export function writeReviewCsv(path, rows) {
-  writeFileAtomic(path, toCsv(REVIEW_HEADERS, rows));
+  const safeRows = rows.map(row =>
+    Object.fromEntries(REVIEW_HEADERS.map(h => [h, sanitizeFormulaCell(row[h] ?? '')]))
+  );
+  writeFileAtomic(path, toCsv(REVIEW_HEADERS, safeRows));
 }
 
 export function readReviewCsv(path) {
-  return existsSync(path) ? parseCsv(readFileSync(path, 'utf8')) : [];
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) return [];
+  if (st.isSymbolicLink()) throw new Error(`复核表文件不允许为符号链接: ${path}`);
+
+  const records = parseCsvRecords(readFileSync(path, 'utf8'));
+  if (!records.length) throw new Error('review.csv 表头缺失或文件为空');
+
+  const [rawHeaders, ...body] = records;
+  const headers = rawHeaders.map(h => unsanitizeFormulaCell(h).trim());
+  const nonEmptyHeaders = headers.filter(Boolean);
+  if (new Set(nonEmptyHeaders).size !== nonEmptyHeaders.length) {
+    throw new Error('review.csv 存在重复表头列');
+  }
+  const headerSet = new Set(nonEmptyHeaders);
+  const missing = REVIEW_HEADERS.filter(h => !headerSet.has(h));
+  if (missing.length) {
+    throw new Error(`review.csv 缺少必要表头列 (${missing.join(', ')})，请确认使用逗号分隔并保留原始表头`);
+  }
+
+  const seenIds = new Set();
+  return body.map((vals, idx) => {
+    if (vals.length > headers.length && vals.slice(headers.length).some(v => v.trim() !== '')) {
+      throw new Error(`review.csv 第 ${idx + 2} 行列数 (${vals.length}) 超出表头列数 (${headers.length})`);
+    }
+    const obj = {};
+    for (let i = 0; i < headers.length; i++) {
+      if (!headers[i]) continue;
+      obj[headers[i]] = unsanitizeFormulaCell(vals[i] ?? '').replace(/\r\n?/g, '\n');
+    }
+    const rawSid = String(obj.source_id ?? '').trim();
+    if (!rawSid) {
+      throw new Error(`review.csv 第 ${idx + 2} 行缺少 source_id`);
+    }
+    const sid = assertSafeId(rawSid, 'CSV source_id');
+    if (seenIds.has(sid)) {
+      throw new Error(`review.csv 中存在重复 source_id: ${sid}`);
+    }
+    seenIds.add(sid);
+    obj.source_id = sid;
+    return obj;
+  });
 }

@@ -3,22 +3,44 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { checkListing } from './rules.mjs';
 
+const INT64_MAX = 9223372036854775807n;
+
 export function loadCommonTemplate(root) {
-  return readFileSync(join(root, 'templates', 'common.md'), 'utf8').replace(/\r\n/g, '\n').trim();
+  return readFileSync(join(root, 'templates', 'common.md'), 'utf8').replace(/\r\n?/g, '\n').trim();
 }
 
 /** 合成完整闲鱼描述：AI 正文 + 通用发货模板 + 末尾 #话题标签 */
 export function assembleContent(body, commonText, hashtags = []) {
   const tagLine = hashtags.map(t => `#${t.replace(/^[#＃]+/, '').trim()}`).filter(t => t.length > 1).join(' ');
-  return [body.replace(/\r\n/g, '\n').trim(), commonText.trim(), tagLine].filter(Boolean).join('\n\n');
+  return [body.replace(/\r\n?/g, '\n').trim(), commonText.trim(), tagLine].filter(Boolean).join('\n\n');
 }
 
-function parseMoney(raw, label, min) {
+export function parseMoney(raw, label, min) {
   if (raw === '' || raw == null) return { value: null, error: `${label}必填` };
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < min) return { value: null, error: `${label}必须是 ≥ ${min} 的数字` };
-  if (Math.abs(n * 100 - Math.round(n * 100)) > 0.001) return { value: null, error: `${label}最多保留 2 位小数` };
+  if (typeof raw === 'number' && !Number.isFinite(raw)) return { value: null, error: `${label}必须是有效数字` };
+  const s = String(raw).trim();
+  if (!s) return { value: null, error: `${label}必填` };
+  if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s)) {
+    return { value: null, error: `${label}必须是十进制数字（最多保留 2 位小数）` };
+  }
+  if (s.startsWith('-')) return { value: null, error: `${label}必须是 ≥ ${min} 的数字` };
+  if (/\.\d{3,}$/.test(s)) return { value: null, error: `${label}最多保留 2 位小数` };
+  const n = Math.round(Number(s) * 100) / 100;
+  if (!Number.isFinite(n) || n < min || n > 1e12) {
+    return { value: null, error: `${label}必须在 ${min}–1000000000000 之间` };
+  }
   return { value: n, error: null };
+}
+
+function parsePositiveInt64(raw, label) {
+  if (typeof raw === 'number' && !Number.isSafeInteger(raw)) {
+    throw new Error(`无效 ${label} "${raw}"：超出安全整数范围，请使用十进制字符串`);
+  }
+  const s = String(raw ?? '').trim();
+  if (!/^[1-9][0-9]*$/.test(s) || BigInt(s) > INT64_MAX) {
+    throw new Error(`无效 ${label} "${raw ?? ''}"：必须是 1..9223372036854775807 的正整数十进制字符串`);
+  }
+  return s;
 }
 
 /**
@@ -39,11 +61,13 @@ export function buildDraft(row, product, cfg, lists) {
 
   const user_name = String(row.user_name || cfg.defaultUserName || '').trim();
   if (!user_name) errors.push('缺少发布店铺 user_name（可在 review.csv 或 .env 的 DEFAULT_USER_NAME 填写）');
+  else if (user_name.length > 128) errors.push('发布店铺 user_name 长度不能超过 128 字符');
 
   const title = String(row.chosen_title || row.title_1 || '').trim();
-  const content = String(row.content || '').replace(/\r\n/g, '\n').trim();
+  const content = String(row.content || '').replace(/\r\n?/g, '\n').trim();
   const channel_cat_id = String(row.channel_cat_id || '').trim();
   if (!channel_cat_id) errors.push('缺少闲鱼类目 ID channel_cat_id');
+  else if (channel_cat_id.length > 128) errors.push('闲鱼类目 ID channel_cat_id 长度不能超过 128 字符');
 
   const price = parseMoney(String(row.price_yuan ?? '').trim(), '售价 price_yuan', 0.01);
   if (price.error) errors.push(price.error);
@@ -53,20 +77,34 @@ export function buildDraft(row, product, cfg, lists) {
   if (express.error) errors.push(express.error);
 
   const stockRaw = String(row.stock ?? '').trim();
-  const stockNum = stockRaw !== '' ? Number(stockRaw) : cfg.defaultStock;
-  if (!Number.isInteger(stockNum) || stockNum < 1 || stockNum > 399960)
+  let stockNum = null;
+  if (stockRaw !== '') {
+    if (/^[1-9]\d*$/.test(stockRaw)) stockNum = Number(stockRaw);
+  } else if (cfg.defaultStock != null) {
+    stockNum = cfg.defaultStock;
+  }
+  if (!Number.isSafeInteger(stockNum) || stockNum < 1 || stockNum > 399960) {
     errors.push('库存 stock 必须是 1–399960 的整数');
+  }
 
   const allowedImages = new Set(product.image_urls || []);
   const rawImages = String(row.images || '').split('|').map(s => s.trim()).filter(Boolean);
+  if (rawImages.length > cfg.maxListingImages) {
+    errors.push(`商品图片最多允许 ${cfg.maxListingImages} 张，当前填写了 ${rawImages.length} 张`);
+  }
   const urls = (rawImages.length ? rawImages : (product.image_urls || [])).slice(0, cfg.maxListingImages);
   if (!urls.length) errors.push('至少需要 1 张商品远程图片 URL');
   for (const u of urls) {
+    if (u.length > 4096) {
+      errors.push(`图片 URL 长度超过 4096 字符：${u.slice(0, 64)}...`);
+      continue;
+    }
     try {
       const parsed = new URL(u);
       if (!['http:', 'https:'].includes(parsed.protocol)) errors.push(`无效图片协议：${u}`);
+      else if (parsed.username || parsed.password) errors.push(`图片 URL 不允许携带认证信息：${u}`);
     } catch { errors.push(`无效图片 URL：${u}`); }
-    if (allowedImages.size && !allowedImages.has(u)) {
+    if (!allowedImages.has(u)) {
       errors.push(`图片 URL 不属于当前批次货源：${u}（若货源已换图，请重新执行 export 并复核）`);
     }
   }
@@ -104,11 +142,17 @@ export function buildDraft(row, product, cfg, lists) {
 
 /** 将绑定模板与创建后取得的闲鱼商品 ID 合成为正式 goofish.link 请求体 */
 export function buildLinkPayload(template, goofishProductId) {
-  const gid = String(goofishProductId ?? '').trim();
-  if (!/^[1-9][0-9]*$/.test(gid)) throw new Error(`无效 goofish_product_id "${goofishProductId ?? ''}"：必须是正整数十进制字符串`);
-  const proj = String(template?.project_id ?? '').trim();
-  if (!/^[1-9][0-9]*$/.test(proj)) throw new Error(`绑定模板缺少有效十进制 project_id "${proj}"`);
-  const sids = Array.isArray(template?.source_ids) ? template.source_ids.map(s => String(s).trim()) : [];
-  if (!sids.length || sids.some(s => !/^[1-9][0-9]*$/.test(s))) throw new Error('绑定模板缺少有效十进制 source_ids');
+  const gid = parsePositiveInt64(goofishProductId, 'goofish_product_id');
+  let proj;
+  try { proj = parsePositiveInt64(template?.project_id, 'project_id'); }
+  catch { throw new Error(`绑定模板缺少有效十进制 project_id "${template?.project_id ?? ''}"`); }
+  if (!Array.isArray(template?.source_ids) || !template.source_ids.length) {
+    throw new Error('绑定模板缺少有效十进制 source_ids');
+  }
+  const sids = template.source_ids.map(s => {
+    try { return parsePositiveInt64(s, 'source_id'); }
+    catch { throw new Error('绑定模板缺少有效十进制 source_ids'); }
+  });
+  if (new Set(sids).size !== sids.length) throw new Error('绑定模板存在重复 source_ids');
   return { project_id: proj, goofish_product_id: gid, source_ids: sids };
 }

@@ -7,8 +7,8 @@
 - **跨轮次强一致保障**：
   - `review-state.json` 独立持久化人工编辑（含未批准行的手改正文、售价、选定标题）与批准快照；`--limit` 缩批导出再恢复不会丢失历史复核记录。
   - 上游换图或重生成默认标题/正文后，`export` 自动清空过期的 `approve=Y` 要求重审；`drafts/` 每轮通过临时目录**整目录原子替换**，撤批或移出批次的旧草稿绝不残留。
-  - `mock=True` 产物物理隔离在 `mock_gen/`，正式 `gen/` 额外校验商品图文+提示词+规则联合指纹 `input_fingerprint` 后才断点跳过。
-  - 素材抓取校验每次重定向与 DNS 公网地址（防 SSRF），图片与网页均按流式字节上限读取并按 URL 哈希缓存。
+  - `mock=True` / `--mock` 产物全链路物理隔离在 `mock_gen/`、`mock_review.csv`、`mock_review-state.json` 与 `mock_drafts/`，绝不污染正式审核状态与草稿；正式 `gen/` 额外校验商品图文+提示词+规则联合指纹 `input_fingerprint` 与结果结构后才断点跳过。
+  - 素材抓取校验每次重定向并固定绑定已解析的公网 IP（防 SSRF 与 DNS 重绑定），图片与网页均按流式解压字节上限读取并按 URL 哈希缓存。
 
 ## 目录结构
 
@@ -62,7 +62,7 @@ node cli.mjs export --batch project-48
 用 Excel / Numbers 打开 `data/project-48/review.csv`：
 - 从 `title_1..3` 中挑一条填入 `chosen_title`（留空则采用当前 `title_1`），或直接改写；
 - 将 `content` 中的 `[待填：...]` / `[待核实]` 替换为真实信息（即使暂未标 `approve=Y`，再次 `export` 也会保留你的手改正文；清空单元格可恢复生成正文）；
-- 填写必填项 `price_yuan`（售价）、`channel_cat_id`（闲鱼类目 ID）、`user_name`（发布店铺，可在 `.env` 配 `DEFAULT_USER_NAME`）；
+- 填写必填项 `price_yuan`（售价）、`channel_cat_id`（闲鱼类目 ID）、`user_name`（发布店铺，可在 `.env` 配 `DEFAULT_USER_NAME`）及 `express_fee_yuan`（运费，默认 `0`，可在 `.env` 配 `DEFAULT_EXPRESS_FEE_YUAN`）；
 - 核对无误的行将 `approve` 填为 `Y` 并保存。
 
 ```bash

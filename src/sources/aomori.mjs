@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { toProductInput } from '../contracts.mjs';
+import { parseJsonSafeInts, toProductInput } from '../contracts.mjs';
 
 function opsScript(cfg) {
   const script = join(cfg.aomoriRepo, 'scripts', 'aomori-ops.mjs');
@@ -18,25 +18,47 @@ export function runAomoriCli(cfg, action, payload = {}) {
       cwd: cfg.aomoriRepo,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    let stdout = '', stderr = '';
+    const stdoutChunks = [], stderrChunks = [];
+    let settled = false;
+    let killTimer = null;
+
+    const settle = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      err ? reject(err) : resolvePromise(val);
+    };
+
     const timer = setTimeout(() => {
-      child.kill('SIGTERM');
-      reject(new Error(`调用 aomori-ops ${action} 超时（>${cfg.cliTimeoutMs}ms）`));
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      killTimer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      }, 1500);
+      killTimer.unref?.();
+      settle(new Error(`调用 aomori-ops ${action} 超时（>${cfg.cliTimeoutMs}ms）`));
     }, cfg.cliTimeoutMs);
 
-    child.stdout.on('data', d => { stdout += d; });
-    child.stderr.on('data', d => { stderr += d; });
-    child.on('error', err => { clearTimeout(timer); reject(err); });
+    child.stdin.on('error', () => {});
+    child.stdout.on('data', d => stdoutChunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
+    child.stderr.on('data', d => stderrChunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
+    child.on('error', err => settle(err));
     child.on('close', code => {
-      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (settled) return;
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
       let parsed = null;
-      try { parsed = JSON.parse(stdout); } catch { /* 非 JSON 输出按原始错误回报 */ }
-      if (code === 0 && parsed?.ok) return resolvePromise(parsed);
+      try { parsed = parseJsonSafeInts(stdout); } catch { /* 非 JSON 输出按原始错误回报 */ }
+      if (code === 0 && parsed?.ok) {
+        settle(null, parsed);
+        return;
+      }
       const msg = parsed?.error || stderr.trim() || stdout.trim() || `退出码 ${code}`;
       const hint = /login|session|auth|token|unauthorized|401/i.test(msg)
         ? `\n提示：请先在终端登录青森国贸 CLI：cd "${cfg.aomoriRepo}" && node scripts/aomori-ops.mjs login`
         : '';
-      reject(new Error(`aomori-ops ${action} 失败：${msg}${hint}`));
+      settle(new Error(`aomori-ops ${action} 失败：${msg}${hint}`));
     });
     child.stdin.end(JSON.stringify(payload));
   });
@@ -46,14 +68,15 @@ export function runAomoriCli(cfg, action, payload = {}) {
 export async function fetchProducts(cfg, { projectId = null, fixturePath = null, limit = null } = {}) {
   let rows;
   if (fixturePath) {
-    const raw = JSON.parse(readFileSync(resolve(fixturePath), 'utf8'));
-    rows = Array.isArray(raw) ? raw : raw.result;
+    const raw = parseJsonSafeInts(readFileSync(resolve(fixturePath), 'utf8').replace(/^\uFEFF/, ''));
+    rows = Array.isArray(raw) ? raw : raw?.result;
     if (!Array.isArray(rows)) throw new Error('fixture 文件必须是商品数组或 { result: [...] }');
     if (projectId != null) rows = rows.filter(r => String(r.project_id) === String(projectId));
   } else {
     const query = projectId != null ? { project_id: String(projectId) } : {};
     const res = await runAomoriCli(cfg, 'sources.list', query);
     rows = res.result;
+    if (!Array.isArray(rows)) throw new Error('aomori-ops sources.list 返回结果缺少数组 result');
   }
   const products = rows.map(toProductInput);
   const sliced = limit != null && limit > 0 ? products.slice(0, limit) : products;
