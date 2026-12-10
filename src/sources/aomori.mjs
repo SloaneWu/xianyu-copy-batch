@@ -1,7 +1,8 @@
-// 青森国贸 CLI 薄封装：只通过子进程读取 sources.list、执行 goofish.create / goofish.link 本地离线预览，或调用 goofish-publish.mjs upload 上传已复查打码图。
+// 青森国贸 CLI 薄封装：只通过子进程读取 sources.list、执行 goofish.create / goofish.link 本地离线预览，或调用 goofish-publish.mjs upload 上传图片。
 import { spawn } from 'node:child_process';
 import { readFileSync, existsSync, lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { assertUploadHost } from '../config.mjs';
 import { parseJsonSafeInts, sha256Hex, toProductInput } from '../contracts.mjs';
 
 const INT64_MAX = 9223372036854775807n;
@@ -164,11 +165,12 @@ export async function fetchProducts(cfg, { projectId = null, sourceIds = null, f
   return sliced;
 }
 
-/** 调用青森 goofish-publish.mjs upload 压缩并上传本地打码图（按字节 SHA-256 去重，绝不触发 create/publish） */
-export async function uploadCensoredImages(cfg, localPaths) {
+/** 调用青森 goofish-publish.mjs upload 压缩并上传本地图片（按字节 SHA-256 去重；host=r2 时屏蔽 Imgbb Key 直传 R2，绝不触发 create/publish） */
+export async function uploadImagesToAomoriHost(cfg, localPaths, { host = cfg.uploadHost || 'r2' } = {}) {
   if (!Array.isArray(localPaths) || !localPaths.length) {
-    throw new Error('缺少待上传的打码图片路径');
+    throw new Error('缺少待上传的图片路径');
   }
+  const targetHost = assertUploadHost(host, '--host');
   const script = publishScript(cfg);
   const resolvedList = [];
   const uniquePaths = [];
@@ -178,7 +180,7 @@ export async function uploadCensoredImages(cfg, localPaths) {
     const full = resolve(String(rawPath));
     const st = lstatSync(full, { throwIfNoEntry: false });
     if (!st || st.isSymbolicLink() || !st.isFile() || st.size <= 0) {
-      throw new Error(`待上传打码图不存在、为空或为符号链接：${rawPath}`);
+      throw new Error(`待上传图片不存在、为空或为符号链接：${rawPath}`);
     }
     const hash = sha256Hex(readFileSync(full));
     resolvedList.push({ full, hash });
@@ -188,9 +190,14 @@ export async function uploadCensoredImages(cfg, localPaths) {
     }
   }
 
+  const childEnv = targetHost === 'r2'
+    ? { ...process.env, IMGBB_API_KEY: '', VITE_IMGBB_API_KEY: '' }
+    : { ...process.env };
+
   const parsed = await new Promise((resolvePromise, reject) => {
     const child = spawn(process.execPath, [script, 'upload', ...uniquePaths], {
       cwd: cfg.aomoriRepo,
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const stdoutChunks = [], stderrChunks = [];
@@ -242,12 +249,20 @@ export async function uploadCensoredImages(cfg, localPaths) {
     throw new Error(`goofish-publish upload 返回 URL 数量 (${uploadedUrls.length}) 与上传文件数 (${uniquePaths.length}) 不一致`);
   }
 
-  for (const u of uploadedUrls) {
+  for (let i = 0; i < uploadedUrls.length; i++) {
+    const u = uploadedUrls[i];
     if (typeof u !== 'string' || u.length > 4096) throw new Error(`上传返回的 URL 非法：${u}`);
     let parsedUrl;
     try { parsedUrl = new URL(u); } catch { throw new Error(`上传返回的 URL 格式非法：${u}`); }
     if (!['http:', 'https:'].includes(parsedUrl.protocol) || parsedUrl.username || parsedUrl.password) {
       throw new Error(`上传返回的 URL 协议或鉴权非法：${u}`);
+    }
+    const actualHost = String(uploadedMeta[i]?.host || '').trim().toLowerCase();
+    if (targetHost === 'r2' && actualHost !== 'r2') {
+      throw new Error(`预期上传至 R2 图床，但实际返回 host="${actualHost || '未知'}" (${u})；已中止防止静默落回不可用图床`);
+    }
+    if (targetHost === 'imgbb' && actualHost !== 'imgbb') {
+      throw new Error(`预期上传至 Imgbb 图床，但实际返回 host="${actualHost || '未知'}" (${u})`);
     }
   }
 
@@ -264,9 +279,13 @@ export async function uploadCensoredImages(cfg, localPaths) {
     items,
     urls: items.map(x => x.url),
     hosts: items.map(x => x.host),
+    target_host: targetHost,
     unique_uploaded: uniquePaths.length,
   };
 }
+
+/** 兼容旧导出名：上传已复查打码图 */
+export const uploadCensoredImages = uploadImagesToAomoriHost;
 
 /** 调用 goofish.create 默认本地预览模式（无 --apply，不联网、不写库） */
 export async function previewGoofishDraft(cfg, draft) {

@@ -57,14 +57,19 @@ node cli.mjs fetch --batch ids-766-768 --source-ids 766-768 --mode preorder
 # 阶段 B：在 Antigravity 对话中调用 run_workflow 执行 workflows/generate.py
 # 参数示例：Args={"batch": "ids-766-768"}（自动读取 batch-meta.json 中的 sale_mode）
 
-# 阶段 B.5（可选，当商品被标记 needs_censor=true 时）：图片打码与图床闭环
+# 阶段 B.5（图片打码与 R2 图床转存；默认 UPLOAD_HOST=r2 直传 file.aomori-inc.com，避免闲管家国内拉取 i.ibb.co/日站失败）
+# 1) 标记 needs_censor=true 的商品走打码复查闭环：
 node cli.mjs censor-prepare --batch ids-766-768
 # 使用 image-censor 技能对 data/ids-766-768/censor_input 打码输出到 censored/，并逐张打开 censored_review/ 红网格复查补框确认无漏遮后：
-node cli.mjs censor-upload --batch ids-766-768 --reviewed
+node cli.mjs censor-upload --batch ids-766-768 --reviewed --host r2
 # （若某件商品系 AI 误报需打码，可执行：node cli.mjs censor-skip --batch ids-766-768 --source-id <sid>）
+
+# 2) 无需打码但原图位于 i.ibb.co / booth.pximg.net 等海外/日站的商品，一键去重转存至 R2：
+node cli.mjs mirror-images --batch ids-766-768 --host r2
 
 # 阶段 C：合成对应售卖模式模板，导出带 UTF-8 BOM 的人工复核表 data/<batch>/review.csv
 node cli.mjs export --batch ids-766-768
+# 阶段 D：可在 drafts 时加 --strict-image-host（或 .env 配 REQUIRE_SAFE_IMAGE_HOST=true）硬拦截非白名单域名图片
 ```
 
 用 Excel / Numbers 打开 `data/project-48/review.csv`：

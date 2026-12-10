@@ -248,12 +248,15 @@ test('needs_censor 全闭环：未打码硬拦截、去重上传登记、草稿�
     assert.equal(noRev.ok, false);
     assert.match(noRev.error, /--reviewed/);
 
-    // 5. 带 --reviewed 上传：共 4 文件，去重后仅实际上传 3 次
-    const up = runCli(['censor-upload', '--batch', 'b-pre', '--reviewed'], env);
+    // 5. 带 --reviewed 上传：共 4 文件，去重后仅实际上传 3 次；默认走 r2 屏蔽父进程 IMGBB Key
+    const up = runCli(['censor-upload', '--batch', 'b-pre', '--reviewed'], { ...env, VITE_IMGBB_API_KEY: 'fake-key' });
     assert.equal(up.ok, true);
+    assert.equal(up.target_host, 'r2');
     assert.equal(up.total_files, 4);
     assert.equal(up.unique_uploaded, 3);
+    assert.deepEqual(up.items[0].hosts, ['r2', 'r2']);
     assert.equal(up.items[0].uploaded_urls[1], up.items[1].uploaded_urls[1]);
+    assert.ok(up.items[0].uploaded_urls.every(u => u.startsWith('https://file.aomori-inc.com/images/test/')));
 
     // 验证 --mock 的 censor-prepare 与 censor-skip 完全物理隔离，不覆盖正式 censor_input 与 censored-images.json
     const mockPrep = runCli(['censor-prepare', '--batch', 'b-pre', '--all', '--mock'], env);
@@ -293,7 +296,7 @@ test('needs_censor 全闭环：未打码硬拦截、去重上传登记、草稿�
     const r766 = rows.find(r => r.source_id === '766');
     const r768 = rows.find(r => r.source_id === '768');
     assert.equal(r766.censor_status, 'censored_uploaded');
-    assert.match(r766.images, /^https:\/\/imgbb\.test\/censored\//);
+    assert.match(r766.images, /^https:\/\/file\.aomori-inc\.com\/images\/test\//);
     assert.equal(r766.approve, '');
     assert.equal(r768.censor_status, 'censor_skipped');
 
@@ -314,7 +317,7 @@ test('needs_censor 全闭环：未打码硬拦截、去重上传登记、草稿�
     assert.equal(okDrafts.ok, true);
     assert.equal(okDrafts.passed_count, 3);
     const d766 = JSON.parse(readFileSync(join(dataDir, 'b-pre', 'drafts', '766.json'), 'utf8'));
-    assert.ok(d766.images.every(u => u.startsWith('https://imgbb.test/censored/')));
+    assert.ok(d766.images.every(u => u.startsWith('https://file.aomori-inc.com/images/test/')));
 
     // 9. 上游货源 766 换图后重新 fetch：旧打码图立即失效回落 pending_censor，且 export 清空批准
     writeFileSync(fixturePath, JSON.stringify([
@@ -338,6 +341,235 @@ test('needs_censor 全闭环：未打码硬拦截、去重上传登记、草稿�
     assert.equal(st.censor_counts.pending_censor, 1);
     assert.equal(st.censor_counts.censored_uploaded, 1);
     assert.equal(st.censor_counts.censor_skipped, 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R2 默认图床、mirror-images 通用海外图转存、pending_censor 严禁绕过、换图失效与 --strict-image-host 门禁', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'xianyu-r2-mirror-'));
+  try {
+    const dataDir = join(tmp, 'data');
+    const uploadLog = join(tmp, 'uploads.jsonl');
+    const env = {
+      DATA_DIR: dataDir,
+      DEFAULT_USER_NAME: 'shop_a',
+      FAKE_UPLOAD_LOG: uploadLog,
+      VITE_IMGBB_API_KEY: 'should-be-masked-by-r2-default',
+    };
+
+    const fixturePath = join(tmp, 'fixture.json');
+    const src801 = {
+      id: 801, project_id: 40, name: '海外原图A 立牌', price_jpy: 2750,
+      image_urls: ['https://i.ibb.co/aaa/01.jpg', 'https://booth.pximg.net/shared/02.jpg'],
+    };
+    const src802 = {
+      id: 802, project_id: 40, name: '海外原图B 立牌', price_jpy: 2750,
+      image_urls: ['https://booth.pximg.net/bbb/01.jpg', 'https://booth.pximg.net/shared/02.jpg'],
+    };
+    const src803 = {
+      id: 803, project_id: 40, name: '待打码C 立牌', price_jpy: 2750,
+      image_urls: ['https://i.ibb.co/ccc/01.jpg'],
+    };
+    const src804 = {
+      id: 804, project_id: 40, name: '已在R2 D 立牌', price_jpy: 2750,
+      image_urls: ['https://file.aomori-inc.com/images/2026/12/already-safe.jpg'],
+    };
+    writeFileSync(fixturePath, JSON.stringify([src801, src802, src803, src804]), 'utf8');
+    runCli(['fetch', '--batch', 'b-r2', '--fixture', fixturePath, '--mode', 'preorder', '--skip-enrich'], env);
+
+    // 预置缓存原图（801 与 802 第 2 张字节相同，用于验证去重）
+    const prodPath = join(dataDir, 'b-r2', 'products.jsonl');
+    const sharedBytes = Buffer.concat([SAMPLE_JPEG, Buffer.from('MIRROR_SHARED')]);
+    const cacheMap = {
+      '801': [Buffer.concat([SAMPLE_JPEG, Buffer.from('MIRROR_801')]), sharedBytes],
+      '802': [Buffer.concat([SAMPLE_JPEG, Buffer.from('MIRROR_802')]), sharedBytes],
+      '803': [Buffer.concat([SAMPLE_JPEG, Buffer.from('MIRROR_803_NSFW')])],
+      '804': [Buffer.concat([SAMPLE_JPEG, Buffer.from('MIRROR_804_SAFE')])],
+    };
+    const prods = readFileSync(prodPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    for (const p of prods) {
+      const dir = join(dataDir, 'b-r2', 'cache', p.source_id);
+      mkdirSync(dir, { recursive: true });
+      p.local_images = cacheMap[p.source_id].map((buf, idx) => {
+        const f = join(dir, `img_${idx}_cafebabe.jpg`);
+        writeFileSync(f, buf);
+        return f;
+      });
+    }
+    writeFileSync(prodPath, prods.map(p => JSON.stringify(p)).join('\n') + '\n', 'utf8');
+
+    // 写入生成结果：801/802/804 无需打码，803 needs_censor=true（pending_censor）
+    const genDir = join(dataDir, 'b-r2', 'gen');
+    for (const [sid, role, extra] of [
+      ['801', '角色A', { needs_censor: false }],
+      ['802', '角色B', { needs_censor: false }],
+      ['803', '角色C', { needs_censor: true, censor_reason: '局部裸露需打码' }],
+      ['804', '角色D', { needs_censor: false }],
+    ]) {
+      writeGenResult(genDir, {
+        source_id: sid, status: 'ok', input_fingerprint: sid.repeat(22).slice(0, 64),
+        copy: makeCopy(role, extra),
+        check: { violations: [], warnings: [] }, rounds: 1, duration_ms: 10, generator: 'real', error: null, created_at: new Date().toISOString(),
+      });
+    }
+
+    // 1. 导出前检查：801/802/803 均为非白名单海外域名，export 报告 unsafe_image_host_items=3 并写入预警
+    const expBefore = runCli(['export', '--batch', 'b-r2'], env);
+    assert.equal(expBefore.ok, true);
+    assert.equal(expBefore.unsafe_image_host_items, 3);
+    assert.equal(expBefore.hosted_mirrored_items, 0);
+
+    const csvPath = join(dataDir, 'b-r2', 'review.csv');
+    let rows = readReviewCsv(csvPath);
+    const r801Init = rows.find(r => r.source_id === '801');
+    const r804Init = rows.find(r => r.source_id === '804');
+    assert.match(r801Init.uncertain_points, /含非白名单域名/);
+    assert.doesNotMatch(r804Init.uncertain_points, /含非白名单域名/);
+
+    // 2. 批准 801 与 804，在 --strict-image-host 与 REQUIRE_SAFE_IMAGE_HOST=true 下：拦截 801（海外域名），放行 804（file.aomori-inc.com）
+    for (const r of rows) {
+      r.price_yuan = '165';
+      r.channel_cat_id = '5001';
+      if (r.source_id === '801' || r.source_id === '804') r.approve = 'Y';
+    }
+    writeReviewCsv(csvPath, rows);
+
+    const strictCli = runCli(['drafts', '--batch', 'b-r2', '--strict-image-host'], env, true);
+    assert.equal(strictCli.ok, false);
+    assert.equal(strictCli.passed_count, 1);
+    assert.equal(strictCli.passed[0].source_id, '804');
+    assert.equal(strictCli.rejected_count, 1);
+    assert.equal(strictCli.rejected[0].source_id, '801');
+    assert.match(strictCli.rejected[0].errors.join(' '), /含非白名单海外\/日站域名/);
+
+    const strictEnv = runCli(['drafts', '--batch', 'b-r2'], { ...env, REQUIRE_SAFE_IMAGE_HOST: 'true' }, true);
+    assert.equal(strictEnv.ok, false);
+    assert.equal(strictEnv.rejected_count, 1);
+    assert.equal(strictEnv.rejected[0].source_id, '801');
+
+    // 默认非严格模式放行 801 但返回 warnings
+    const warnDrafts = runCli(['drafts', '--batch', 'b-r2'], env);
+    assert.equal(warnDrafts.ok, true);
+    assert.equal(warnDrafts.passed_count, 2);
+    assert.equal(warnDrafts.warnings.length, 1);
+    assert.equal(warnDrafts.warnings[0].source_id, '801');
+
+    // 3. mirror-images 严禁绕过 pending_censor（显式点名 803 报错拒绝）
+    const explicitPendingErr = runCli(['mirror-images', '--batch', 'b-r2', '--source-ids', '803'], env, true);
+    assert.equal(explicitPendingErr.ok, false);
+    assert.match(explicitPendingErr.error, /pending_censor/);
+
+    // 4. 整批 mirror-images：自动跳过 803（pending_censor）和 804（已安全），仅转存 801/802 共 4 张（SHA-256 去重为 3 次上传）至 R2
+    const mirrored = runCli(['mirror-images', '--batch', 'b-r2'], env);
+    assert.equal(mirrored.ok, true);
+    assert.equal(mirrored.target_host, 'r2');
+    assert.equal(mirrored.mirrored_items, 2);
+    assert.equal(mirrored.total_files, 4);
+    assert.equal(mirrored.unique_uploaded, 3);
+    assert.deepEqual(mirrored.skipped_pending_censor, ['803']);
+    assert.deepEqual(mirrored.skipped_already_safe, ['804']);
+    assert.equal(mirrored.items[0].uploaded_urls[1], mirrored.items[1].uploaded_urls[1]);
+    assert.ok(mirrored.items.every(it => it.hosts.every(h => h === 'r2') && it.uploaded_urls.every(u => u.startsWith('https://file.aomori-inc.com/images/test/'))));
+
+    // --mock 物理隔离：mirror-images --mock 读取 mock_gen 写入 mock_hosted-images.json，不影响正式 hosted-images.json
+    const mockGenDir = join(dataDir, 'b-r2', 'mock_gen');
+    writeGenResult(mockGenDir, {
+      source_id: '801', status: 'ok', input_fingerprint: '8'.repeat(64),
+      copy: makeCopy('角色A', { needs_censor: false }),
+      check: { violations: [], warnings: [] }, rounds: 1, duration_ms: 10, generator: 'mock', error: null, created_at: new Date().toISOString(),
+    });
+    const mockMirrored = runCli(['mirror-images', '--batch', 'b-r2', '--source-ids', '801', '--host', 'imgbb', '--mock'], env);
+    assert.equal(mockMirrored.ok, true);
+    assert.equal(mockMirrored.target_host, 'imgbb');
+    assert.ok(mockMirrored.hosted_map.endsWith('mock_hosted-images.json'));
+    assert.ok(existsSync(join(dataDir, 'b-r2', 'mock_hosted-images.json')));
+    assert.ok(mockMirrored.items[0].uploaded_urls.every(u => u.startsWith('https://imgbb.test/censored/')));
+
+    // 验证显式 --host imgbb 在无 IMGBB Key 环境下触发 host 校验报错（绝不静默漂移）
+    const imgbbMissingKey = runCli(['mirror-images', '--batch', 'b-r2', '--source-ids', '801', '--host', 'imgbb', '--mock'], {
+      DATA_DIR: dataDir,
+      DEFAULT_USER_NAME: 'shop_a',
+      IMGBB_API_KEY: '',
+      VITE_IMGBB_API_KEY: '',
+    }, true);
+    assert.equal(imgbbMissingKey.ok, false);
+    assert.match(imgbbMissingKey.error, /imgbb/i);
+
+    // 5. 重新 export：801/802 自动切换为 R2 链接（旧 approve=Y 因图片变更作废），仅剩 803 为 unsafe_image_host_items
+    const expAfterMirror = runCli(['export', '--batch', 'b-r2'], env);
+    assert.equal(expAfterMirror.ok, true);
+    assert.equal(expAfterMirror.hosted_mirrored_items, 2);
+    assert.equal(expAfterMirror.unsafe_image_host_items, 1);
+    assert.equal(expAfterMirror.invalidated_approvals, 1);
+
+    rows = readReviewCsv(csvPath);
+    const r801Mirrored = rows.find(r => r.source_id === '801');
+    const r802Mirrored = rows.find(r => r.source_id === '802');
+    assert.match(r801Mirrored.images, /^https:\/\/file\.aomori-inc\.com\/images\/test\//);
+    assert.match(r802Mirrored.images, /^https:\/\/file\.aomori-inc\.com\/images\/test\//);
+    assert.equal(r801Mirrored.approve, '');
+
+    // 重新批准 801/802/804 后 --strict-image-host 全部放行且 0 预警
+    for (const r of rows) {
+      if (r.source_id !== '803') r.approve = 'Y';
+    }
+    writeReviewCsv(csvPath, rows);
+    const strictPass = runCli(['drafts', '--batch', 'b-r2', '--strict-image-host'], env);
+    assert.equal(strictPass.ok, true);
+    assert.equal(strictPass.passed_count, 3);
+    assert.equal(strictPass.warnings.length, 0);
+    const d801 = JSON.parse(readFileSync(join(dataDir, 'b-r2', 'drafts', '801.json'), 'utf8'));
+    assert.ok(d801.images.every(u => u.startsWith('https://file.aomori-inc.com/images/test/')));
+
+    // 6. 上游货源 801 换图后重新 fetch：hosted-images.json 旧映射自动失效并触发 export 清空批准
+    writeFileSync(fixturePath, JSON.stringify([
+      { ...src801, image_urls: ['https://i.ibb.co/aaa/01_v2.jpg', 'https://booth.pximg.net/shared/02.jpg'] },
+      src802,
+      src803,
+      src804,
+    ]), 'utf8');
+    runCli(['fetch', '--batch', 'b-r2', '--fixture', fixturePath, '--skip-enrich'], env);
+    const expStale = runCli(['export', '--batch', 'b-r2'], env);
+    assert.equal(expStale.hosted_mirrored_items, 1);
+    assert.equal(expStale.unsafe_image_host_items, 2);
+    assert.equal(expStale.invalidated_approvals, 1);
+
+    const rowsStale = readReviewCsv(csvPath);
+    const r801Stale = rowsStale.find(r => r.source_id === '801');
+    assert.equal(r801Stale.approve, '');
+    assert.match(r801Stale.images, /^https:\/\/i\.ibb\.co\/aaa\/01_v2\.jpg/);
+    assert.match(r801Stale.uncertain_points, /旧 R2 转存图已失效/);
+
+    // 7. 显式 --host imgbb 对 censor-upload 同样有效（补回上一步 --skip-enrich 重置的本地离线缓存路径）
+    const prodsAfterRefetch = readFileSync(prodPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    const p803 = prodsAfterRefetch.find(p => p.source_id === '803');
+    p803.local_images = [join(dataDir, 'b-r2', 'cache', '803', 'img_0_cafebabe.jpg')];
+    writeFileSync(prodPath, prodsAfterRefetch.map(p => JSON.stringify(p)).join('\n') + '\n', 'utf8');
+
+    runCli(['censor-prepare', '--batch', 'b-r2'], env);
+    const c803Dir = join(dataDir, 'b-r2', 'censored', '803');
+    mkdirSync(c803Dir, { recursive: true });
+    writeFileSync(join(c803Dir, '00.jpg'), Buffer.concat([SAMPLE_JPEG, Buffer.from('CENSORED_803')]));
+    const upImgbb = runCli(['censor-upload', '--batch', 'b-r2', '--reviewed', '--host', 'imgbb'], env);
+    assert.equal(upImgbb.ok, true);
+    assert.equal(upImgbb.target_host, 'imgbb');
+    assert.deepEqual(upImgbb.items[0].hosts, ['imgbb']);
+    assert.ok(upImgbb.items[0].uploaded_urls[0].startsWith('https://imgbb.test/censored/'));
+
+    // 8. 尚未运行 generate.py（gen 缺失）的货源不得被 mirror-images 误传公网 R2；REQUIRE_SAFE_IMAGE_HOST=true 且白名单为空时配置直接报错
+    rmSync(join(genDir, '801.json'), { force: true });
+    const unscreenedSkip = runCli(['mirror-images', '--batch', 'b-r2'], env);
+    assert.equal(unscreenedSkip.ok, true);
+    assert.deepEqual(unscreenedSkip.skipped_pending_gen, ['801']);
+    const unscreenedErr = runCli(['mirror-images', '--batch', 'b-r2', '--source-ids', '801'], env, true);
+    assert.equal(unscreenedErr.ok, false);
+    assert.match(unscreenedErr.error, /尚未完成有效 AI 生成筛查/);
+
+    assert.throws(
+      () => loadConfig({ AOMORI_REPO: FAKE_AOMORI, REQUIRE_SAFE_IMAGE_HOST: 'true', SAFE_IMAGE_HOSTS: '' }),
+      /SAFE_IMAGE_HOSTS 不能为空/
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

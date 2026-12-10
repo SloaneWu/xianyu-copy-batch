@@ -16,34 +16,92 @@ function sameUrlList(a, b) {
   return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((u, i) => u === b[i]);
 }
 
-/** 结合生成结果与打码图映射，解析单件商品当前的打码状态、推荐导出图片与允许草稿图片集合 */
-export function resolveEffectiveImages(product, genResult, censorEntry, cfg) {
+/** 检测图片 URL 域名是否全部在闲管家国内稳定拉取白名单中，并标记 .webp 后缀提醒 */
+export function inspectImageHosts(urls, safeImageHosts = []) {
+  const safeSet = new Set((safeImageHosts || []).map(h => String(h).trim().toLowerCase().replace(/\.+$/, '')));
+  const unsafeHosts = [];
+  const seenUnsafe = new Set();
+  const webpUrls = [];
+
+  for (const raw of (urls || [])) {
+    try {
+      const u = new URL(String(raw).trim());
+      const host = u.hostname.toLowerCase().replace(/\.+$/, '');
+      if (safeSet.size > 0 && !safeSet.has(host) && !seenUnsafe.has(host)) {
+        seenUnsafe.add(host);
+        unsafeHosts.push(host);
+      }
+      if (/\.webp$/i.test(u.pathname)) webpUrls.push(String(raw).trim());
+    } catch { /* 无效 URL 留待 buildDraft 主校验报错 */ }
+  }
+  return {
+    allSafe: unsafeHosts.length === 0,
+    unsafeHosts,
+    webpUrls,
+  };
+}
+
+/**
+ * 结合生成结果、打码图映射与非打码转存映射，解析单件商品当前的打码状态、图片来源、推荐导出图片与允许草稿集合。
+ * 强安全优先级：censored_uploaded > pending_censor（严禁 hostedEntry 绕过） > mirrored > raw。
+ */
+export function resolveEffectiveImages(product, genResult, censorEntry, cfg, hostedEntry = null) {
   const rawUrls = Array.isArray(product?.image_urls) ? product.image_urls : [];
   const hasUsableGen = Boolean(genResult && genResult.status !== 'failed' && genResult.copy);
   const needsCensor = hasUsableGen ? Boolean(genResult.copy.needs_censor) : false;
-  const sameSources = Boolean(censorEntry && sameUrlList(censorEntry.source_image_urls, rawUrls));
+  const sameCensor = Boolean(censorEntry && sameUrlList(censorEntry.source_image_urls, rawUrls));
+  const sameHosted = Boolean(hostedEntry && sameUrlList(hostedEntry.source_image_urls, rawUrls));
 
-  if (sameSources && censorEntry.reviewed === true && Array.isArray(censorEntry.uploaded_urls) && censorEntry.uploaded_urls.length > 0) {
+  if (sameCensor && censorEntry.reviewed === true && Array.isArray(censorEntry.uploaded_urls) && censorEntry.uploaded_urls.length > 0) {
+    const freshImages = censorEntry.uploaded_urls.slice(0, cfg.maxListingImages);
     return {
       censorStatus: 'censored_uploaded',
-      freshImages: censorEntry.uploaded_urls.slice(0, cfg.maxListingImages),
+      imageSource: 'censored',
+      freshImages,
       allowedImageUrls: censorEntry.uploaded_urls,
       staleCensor: false,
+      staleHosted: false,
+      hostCheck: inspectImageHosts(freshImages, cfg.safeImageHosts),
     };
   }
-  if (sameSources && censorEntry.skipped === true) {
+
+  const isSkipped = sameCensor && censorEntry.skipped === true;
+  if (needsCensor && !isSkipped) {
+    const freshImages = rawUrls.slice(0, cfg.maxListingImages);
     return {
-      censorStatus: 'censor_skipped',
-      freshImages: rawUrls.slice(0, cfg.maxListingImages),
+      censorStatus: 'pending_censor',
+      imageSource: 'raw',
+      freshImages,
       allowedImageUrls: rawUrls,
-      staleCensor: false,
+      staleCensor: Boolean(censorEntry && !sameCensor),
+      staleHosted: false,
+      hostCheck: inspectImageHosts(freshImages, cfg.safeImageHosts),
     };
   }
+
+  const censorStatus = isSkipped ? 'censor_skipped' : 'not_needed';
+  if (sameHosted && Array.isArray(hostedEntry.uploaded_urls) && hostedEntry.uploaded_urls.length > 0) {
+    const freshImages = hostedEntry.uploaded_urls.slice(0, cfg.maxListingImages);
+    return {
+      censorStatus,
+      imageSource: 'mirrored',
+      freshImages,
+      allowedImageUrls: hostedEntry.uploaded_urls,
+      staleCensor: Boolean(censorEntry && !sameCensor),
+      staleHosted: false,
+      hostCheck: inspectImageHosts(freshImages, cfg.safeImageHosts),
+    };
+  }
+
+  const freshImages = rawUrls.slice(0, cfg.maxListingImages);
   return {
-    censorStatus: needsCensor ? 'pending_censor' : 'not_needed',
-    freshImages: rawUrls.slice(0, cfg.maxListingImages),
+    censorStatus,
+    imageSource: 'raw',
+    freshImages,
     allowedImageUrls: rawUrls,
-    staleCensor: Boolean(censorEntry && !sameSources),
+    staleCensor: Boolean(censorEntry && !sameCensor),
+    staleHosted: Boolean(hostedEntry && !sameHosted),
+    hostCheck: inspectImageHosts(freshImages, cfg.safeImageHosts),
   };
 }
 
@@ -87,8 +145,9 @@ function parsePositiveInt64(raw, label) {
  */
 export function buildDraft(row, product, cfg, lists, opts = {}) {
   const errors = [];
+  const warnings = [];
   if (!product) {
-    return { draft: null, linkTemplate: null, errors: [`货源 ${row.source_id} 不在当前批次 products.jsonl 中，请先重新执行 export`] };
+    return { draft: null, linkTemplate: null, errors: [`货源 ${row.source_id} 不在当前批次 products.jsonl 中，请先重新执行 export`], warnings };
   }
 
   if (opts.censorStatus === 'pending_censor') {
@@ -156,10 +215,23 @@ export function buildDraft(row, product, cfg, lists, opts = {}) {
     }
   }
 
+  const hostCheck = inspectImageHosts(urls, cfg.safeImageHosts);
+  if (!hostCheck.allSafe) {
+    const tip = opts.censorStatus === 'censored_uploaded'
+      ? '请先执行 censor-upload --reviewed --host r2 重传至 R2'
+      : '请先执行 mirror-images --host r2 转存至 R2';
+    const msg = `图片含非白名单海外/日站域名 (${hostCheck.unsafeHosts.join(', ')})，闲管家国内服务器上架可能报“上传第1张图片失败”（${tip}）`;
+    if (opts.requireSafeImageHost) errors.push(msg);
+    else warnings.push(msg);
+  }
+  if (hostCheck.webpUrls.length) {
+    warnings.push(`图片含 .webp 后缀 (${hostCheck.webpUrls.length} 张)，部分闲管家通道对 webp 兼容性较差`);
+  }
+
   for (const v of checkListing(title, content, cfg, lists))
     errors.push(`[${v.code}] ${v.field}: ${v.detail}`);
 
-  if (errors.length) return { draft: null, linkTemplate: null, errors };
+  if (errors.length) return { draft: null, linkTemplate: null, errors, warnings };
 
   const linkTemplate = prodProj
     ? {
@@ -173,6 +245,7 @@ export function buildDraft(row, product, cfg, lists, opts = {}) {
 
   return {
     errors: [],
+    warnings,
     draft: {
       user_name,
       title,

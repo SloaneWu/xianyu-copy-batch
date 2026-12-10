@@ -12,6 +12,8 @@ function main() {
   if (!paths.length) {
     throw new Error('Give image files or folders to upload');
   }
+  const hasImgbbKey = Boolean(String(process.env.IMGBB_API_KEY || process.env.VITE_IMGBB_API_KEY || '').trim());
+  const targetHost = hasImgbbKey ? 'imgbb' : 'r2';
   const images = paths.map(raw => {
     const full = resolve(raw);
     const st = lstatSync(full, { throwIfNoEntry: false });
@@ -21,12 +23,14 @@ function main() {
     const buf = readFileSync(full);
     const hash = createHash('sha256').update(buf).digest('hex').slice(0, 16);
     const ext = (extname(full) || '.jpg').toLowerCase();
-    const url = `https://imgbb.test/censored/${hash}${ext}`;
-    return { source: full, url, host: 'imgbb', bytes: buf.length };
+    const url = targetHost === 'r2'
+      ? `https://file.aomori-inc.com/images/test/${hash}${ext}`
+      : `https://imgbb.test/censored/${hash}${ext}`;
+    return { source: full, url, host: targetHost, bytes: buf.length };
   });
 
   if (process.env.FAKE_UPLOAD_LOG) {
-    appendFileSync(resolve(process.env.FAKE_UPLOAD_LOG), JSON.stringify({ count: paths.length, urls: images.map(i => i.url) }) + '\n', 'utf8');
+    appendFileSync(resolve(process.env.FAKE_UPLOAD_LOG), JSON.stringify({ host: targetHost, count: paths.length, urls: images.map(i => i.url) }) + '\n', 'utf8');
   }
   process.stdout.write(JSON.stringify({ ok: true, images, urls: images.map(i => i.url) }, null, 2) + '\n');
 }

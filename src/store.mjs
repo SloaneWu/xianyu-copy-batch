@@ -218,6 +218,24 @@ export function writeCensoredMap(path, data) {
   }, null, 2) + '\n');
 }
 
+export function readHostedMap(path) {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) return { version: 1, items: {} };
+  if (st.isSymbolicLink() || !st.isFile()) throw new Error(`转存图映射文件非法或为符号链接: ${path}`);
+  const parsed = JSON.parse(readFileSync(path, 'utf8'));
+  return {
+    version: 1,
+    items: parsed?.items && typeof parsed.items === 'object' && !Array.isArray(parsed.items) ? parsed.items : {},
+  };
+}
+
+export function writeHostedMap(path, data) {
+  writeFileAtomic(path, JSON.stringify({
+    version: 1,
+    items: data?.items || {},
+  }, null, 2) + '\n');
+}
+
 /**
  * 将当前 review.csv 中的人工修改合并回持久化的 review-state.json。
  * - 不在本次 exported_ids 但在历史 items 中的商品（如 fetch --limit 缩批）原样保留；

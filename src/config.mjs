@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 export const SALE_MODES = ['spot', 'preorder'];
+export const UPLOAD_HOSTS = ['r2', 'auto', 'imgbb'];
 const OS_ROOT_SYMLINKS = new Set(['/tmp', '/var', '/etc']);
 
 /** 校验售卖模式（spot 回国现货 / preorder 提前预定） */
@@ -15,6 +16,15 @@ export function assertSaleMode(value, label = '售卖模式') {
   const s = String(value ?? '').trim().toLowerCase();
   if (!SALE_MODES.includes(s)) {
     throw new Error(`${label} "${value ?? ''}" 非法：仅支持 ${SALE_MODES.join(' / ')}`);
+  }
+  return s;
+}
+
+/** 校验图床上传策略（r2 直传青森 Cloudflare R2 / auto 青森默认 / imgbb） */
+export function assertUploadHost(value, label = '图床模式') {
+  const s = String(value ?? '').trim().toLowerCase();
+  if (!UPLOAD_HOSTS.includes(s)) {
+    throw new Error(`${label} "${value ?? ''}" 非法：仅支持 ${UPLOAD_HOSTS.join(' / ')}`);
   }
   return s;
 }
@@ -118,6 +128,21 @@ export function loadConfig(overrides = {}) {
     if (!allowed.includes(str(key))) throw new Error(`配置 ${key} 只能是 ${allowed.join(' / ')}`);
     return str(key);
   };
+  const boolOpt = key => {
+    const s = str(key).toLowerCase();
+    if (s === 'true' || s === '1') return true;
+    if (s === 'false' || s === '0') return false;
+    throw new Error(`配置 ${key} 只能是 true / false，当前为 "${raw[key] ?? ''}"`);
+  };
+  const hostList = key => {
+    const items = str(key).split(',').map(s => s.trim().toLowerCase().replace(/\.+$/, '')).filter(Boolean);
+    for (const h of items) {
+      if (!/^[a-z0-9.-]+$/.test(h) || h.includes('..') || h.startsWith('.') || h.endsWith('.')) {
+        throw new Error(`配置 ${key} 包含非法域名 "${h}"`);
+      }
+    }
+    return Object.freeze([...new Set(items)]);
+  };
 
   const aomoriRepo = expandPath(raw.AOMORI_REPO, 'AOMORI_REPO');
   const dataDir = expandPath(raw.DATA_DIR, 'DATA_DIR');
@@ -141,6 +166,12 @@ export function loadConfig(overrides = {}) {
 
   const defaultUserName = str('DEFAULT_USER_NAME');
   if (defaultUserName.length > 128) throw new Error('配置 DEFAULT_USER_NAME 长度不能超过 128 个字符');
+
+  const safeImageHosts = hostList('SAFE_IMAGE_HOSTS');
+  const requireSafeImageHost = boolOpt('REQUIRE_SAFE_IMAGE_HOST');
+  if (requireSafeImageHost && !safeImageHosts.length) {
+    throw new Error('配置 REQUIRE_SAFE_IMAGE_HOST=true 时 SAFE_IMAGE_HOSTS 不能为空');
+  }
 
   return Object.freeze({
     aomoriRepo,
@@ -172,6 +203,9 @@ export function loadConfig(overrides = {}) {
     contentMax,
     maxListingImages: intRange('MAX_LISTING_IMAGES', 1, 9),
     defaultSaleMode: oneOf('DEFAULT_SALE_MODE', SALE_MODES),
+    uploadHost: oneOf('UPLOAD_HOST', UPLOAD_HOSTS),
+    safeImageHosts,
+    requireSafeImageHost,
     defaultUserName,
     defaultExpressFeeYuan: optMoney('DEFAULT_EXPRESS_FEE_YUAN', 0),
     defaultStock: optStock('DEFAULT_STOCK'),
@@ -198,6 +232,8 @@ export function batchPaths(cfg, batch, { mock = false } = {}) {
   const mockCensoredReview = safeChildPath(dir, 'mock_censored_review', '模拟打码复查目录');
   const censoredMap = safeChildPath(dir, 'censored-images.json', '打码图映射文件');
   const mockCensoredMap = safeChildPath(dir, 'mock_censored-images.json', '模拟打码图映射文件');
+  const hostedMap = safeChildPath(dir, 'hosted-images.json', '转存图映射文件');
+  const mockHostedMap = safeChildPath(dir, 'mock_hosted-images.json', '模拟转存图映射文件');
   const censorManifest = safeChildPath(dir, 'censor-manifest.json', '打码清单文件');
   const mockCensorManifest = safeChildPath(dir, 'mock_censor-manifest.json', '模拟打码清单文件');
   return {
@@ -217,17 +253,20 @@ export function batchPaths(cfg, batch, { mock = false } = {}) {
     review,
     drafts,
     censoredMap,
+    hostedMap,
     censorManifest,
     mockReviewState,
     mockReview,
     mockDrafts,
     mockCensoredMap,
+    mockHostedMap,
     mockCensorManifest,
     activeGen: mock ? mockGen : gen,
     activeReviewState: mock ? mockReviewState : reviewState,
     activeReview: mock ? mockReview : review,
     activeDrafts: mock ? mockDrafts : drafts,
     activeCensoredMap: mock ? mockCensoredMap : censoredMap,
+    activeHostedMap: mock ? mockHostedMap : hostedMap,
     activeCensorManifest: mock ? mockCensorManifest : censorManifest,
     activeCensorInput: mock ? mockCensorInput : censorInput,
     activeCensoredDir: mock ? mockCensoredDir : censoredDir,
