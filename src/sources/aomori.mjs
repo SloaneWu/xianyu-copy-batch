@@ -26,15 +26,15 @@ export function runAomoriCli(cfg, action, payload = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
       err ? reject(err) : resolvePromise(val);
     };
 
+    const graceMs = Math.min(1500, Math.max(100, cfg.cliTimeoutMs));
     const timer = setTimeout(() => {
       try { child.kill('SIGTERM'); } catch { /* ignore */ }
       killTimer = setTimeout(() => {
         try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      }, 1500);
+      }, graceMs);
       killTimer.unref?.();
       settle(new Error(`调用 aomori-ops ${action} 超时（>${cfg.cliTimeoutMs}ms）`));
     }, cfg.cliTimeoutMs);
@@ -42,7 +42,10 @@ export function runAomoriCli(cfg, action, payload = {}) {
     child.stdin.on('error', () => {});
     child.stdout.on('data', d => stdoutChunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
     child.stderr.on('data', d => stderrChunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
-    child.on('error', err => settle(err));
+    child.on('error', err => {
+      if (killTimer) clearTimeout(killTimer);
+      settle(err);
+    });
     child.on('close', code => {
       if (killTimer) clearTimeout(killTimer);
       if (settled) return;

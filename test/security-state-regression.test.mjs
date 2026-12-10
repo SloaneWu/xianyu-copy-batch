@@ -314,13 +314,32 @@ test('规则 NFKC/零宽抗绕过、商标符号与国旗 Emoji 区分、标题�
   assert.equal(parseJsonSafeInts('{"id":9223372036854775807}').id, '9223372036854775807');
   assert.throws(() => toProductInput({ id: 9007199254740993, name: 'x' }), /安全整数/);
 
-  // runAomoriCli：子进程提前退出时不触发未捕获 EPIPE 崩溃
+  // runAomoriCli：子进程提前退出时不触发未捕获 EPIPE 崩溃；忽略 SIGTERM 的卡死子进程在超时后必须被 SIGKILL 强杀
   const earlyExitRepo = mkdtempSync(join(tmpdir(), 'xianyu-epipe-'));
   try {
     mkdirSync(join(earlyExitRepo, 'scripts'), { recursive: true });
     writeFileSync(join(earlyExitRepo, 'scripts', 'aomori-ops.mjs'), 'process.exit(1);\n', 'utf8');
     const badCfg = loadConfig({ AOMORI_REPO: earlyExitRepo, DATA_DIR: join(earlyExitRepo, 'data') });
     await assert.rejects(() => runAomoriCli(badCfg, 'goofish.create', { huge: 'x'.repeat(2_000_000) }), /aomori-ops goofish\.create 失败/);
+
+    const pidFile = join(earlyExitRepo, 'child.pid');
+    writeFileSync(
+      join(earlyExitRepo, 'scripts', 'aomori-ops.mjs'),
+      `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8');
+process.on('SIGTERM', () => {});
+setInterval(() => {}, 1000);
+`,
+      'utf8'
+    );
+    const hangCfg = loadConfig({ AOMORI_REPO: earlyExitRepo, DATA_DIR: join(earlyExitRepo, 'data'), CLI_TIMEOUT_MS: '120' });
+    await assert.rejects(() => runAomoriCli(hangCfg, 'sources.list', {}), /超时/);
+    const childPid = Number(readFileSync(pidFile, 'utf8').trim());
+    assert.ok(Number.isInteger(childPid) && childPid > 0);
+    await new Promise(r => setTimeout(r, 350));
+    let alive = true;
+    try { process.kill(childPid, 0); } catch (e) { if (e.code === 'ESRCH') alive = false; }
+    assert.equal(alive, false, `忽略 SIGTERM 的子进程 (${childPid}) 应当已被 SIGKILL 终止`);
   } finally {
     rmSync(earlyExitRepo, { recursive: true, force: true });
   }
