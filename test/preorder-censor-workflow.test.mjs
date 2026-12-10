@@ -66,6 +66,7 @@ test('parseSourceIdsSpec 与 fetch --source-ids 区间筛选、缺失报错及 m
   try {
     const sourcesFile = join(tmp, 'sources.json');
     writeFileSync(sourcesFile, JSON.stringify([
+      { id: 5, project_id: 1, name: '' }, // 历史无关脏数据行，不得拖垮 --source-ids 766-768
       { id: 766, project_id: 40, name: 'ともち 立牌', price_jpy: 2750, image_urls: ['https://img.test/a.jpg', 'https://img.test/shared.jpg'] },
       { id: 767, project_id: 40, name: '怜王 立牌', price_jpy: 2750, image_urls: ['https://img.test/b.jpg', 'https://img.test/shared.jpg'] },
       { id: 768, project_id: 40, name: '裕二朗 立牌', price_jpy: 2750, image_urls: ['https://img.test/c.jpg', 'https://img.test/shared.jpg'] },
@@ -254,10 +255,34 @@ test('needs_censor 全闭环：未打码硬拦截、去重上传登记、草稿�
     assert.equal(up.unique_uploaded, 3);
     assert.equal(up.items[0].uploaded_urls[1], up.items[1].uploaded_urls[1]);
 
-    // 验证 --mock 的 censor-skip 物理隔离不污染正式 censored-images.json
+    // 验证 --mock 的 censor-prepare 与 censor-skip 完全物理隔离，不覆盖正式 censor_input 与 censored-images.json
+    const mockPrep = runCli(['censor-prepare', '--batch', 'b-pre', '--all', '--mock'], env);
+    assert.equal(mockPrep.ok, true);
+    assert.ok(mockPrep.censor_input.endsWith('mock_censor_input'));
+    assert.ok(existsSync(join(dataDir, 'b-pre', 'mock_censor_input', '768', '00.jpg')));
+    assert.equal(existsSync(join(dataDir, 'b-pre', 'censor_input', '768')), false);
+
     const mockSkip = runCli(['censor-skip', '--batch', 'b-pre', '--source-id', '766', '--mock'], env);
     assert.equal(mockSkip.ok, true);
     assert.ok(existsSync(join(dataDir, 'b-pre', 'mock_censored-images.json')));
+
+    // 整批再次执行 censor-prepare（此时 766/767 已上传，768 已豁免）：应清空正式 censor_input 残留旧目录
+    const prepClean = runCli(['censor-prepare', '--batch', 'b-pre'], env);
+    assert.equal(prepClean.prepared_count, 0);
+    assert.equal(existsSync(join(dataDir, 'b-pre', 'censor_input', '766')), false);
+
+    // 验证不受 image-censor 支持的 .gif 提前报错拦截
+    const gifFile = join(dataDir, 'b-pre', 'cache', '768', 'img_0_deadbeef.gif');
+    writeFileSync(gifFile, Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00;'));
+    const prodsWithGif = readFileSync(prodPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    const p768OrigImgs = [...prodsWithGif[2].local_images];
+    prodsWithGif[2].local_images = [gifFile];
+    writeFileSync(prodPath, prodsWithGif.map(p => JSON.stringify(p)).join('\n') + '\n', 'utf8');
+    const gifErr = runCli(['censor-prepare', '--batch', 'b-pre', '--source-ids', '768'], env, true);
+    assert.equal(gifErr.ok, false);
+    assert.match(gifErr.error, /不受 image-censor 支持/);
+    prodsWithGif[2].local_images = p768OrigImgs;
+    writeFileSync(prodPath, prodsWithGif.map(p => JSON.stringify(p)).join('\n') + '\n', 'utf8');
 
     // 6. 重新 export：766/767 变为 censored_uploaded 并自动替换打码图 URL，旧 approve=Y 自动作废要求重审；768 为 censor_skipped
     const exp2 = runCli(['export', '--batch', 'b-pre'], env);

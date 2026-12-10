@@ -133,18 +133,26 @@ export async function fetchProducts(cfg, { projectId = null, sourceIds = null, f
     if (!Array.isArray(rows)) throw new Error('aomori-ops sources.list 返回结果缺少数组 result');
   }
 
-  let products = rows.map(toProductInput);
+  let products;
   if (wantedIds) {
-    const byId = new Map();
-    for (const p of products) {
-      if (byId.has(p.source_id)) throw new Error(`货源列表存在重复 source_id: ${p.source_id}`);
-      byId.set(p.source_id, p);
+    const wantedSet = new Set(wantedIds);
+    const rawById = new Map();
+    for (const row of rows) {
+      if (!row || typeof row !== 'object' || row.id == null) continue;
+      const rawId = typeof row.id === 'number'
+        ? (Number.isSafeInteger(row.id) ? String(row.id) : null)
+        : String(row.id).trim();
+      if (!rawId || !wantedSet.has(rawId)) continue;
+      if (rawById.has(rawId)) throw new Error(`货源列表存在重复 source_id: ${rawId}`);
+      rawById.set(rawId, row);
     }
-    const missing = wantedIds.filter(id => !byId.has(id));
+    const missing = wantedIds.filter(id => !rawById.has(id));
     if (missing.length) {
       throw new Error(`未在货源库中找到以下 source_id：${missing.join(', ')}`);
     }
-    products = wantedIds.map(id => byId.get(id));
+    products = wantedIds.map(id => toProductInput(rawById.get(id)));
+  } else {
+    products = rows.map(toProductInput);
   }
 
   const sliced = limit != null && limit > 0 ? products.slice(0, limit) : products;

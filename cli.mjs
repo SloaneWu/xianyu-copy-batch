@@ -513,6 +513,8 @@ async function cmdLinkPayload(cfg, opts) {
   return { ok: true, action: 'link-payload', batch: opts.batch, mock, source_id: sid, link_file: linkFile, payload: verified };
 }
 
+const CENSOR_SUPPORTED_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp']);
+
 function readCensorManifest(path) {
   const st = lstatSync(path, { throwIfNoEntry: false });
   if (!st) return { version: 1, items: {} };
@@ -534,7 +536,6 @@ async function cmdCensorPrepare(cfg, opts) {
 
   const genMap = readGenResults(paths.activeGen);
   const censoredMap = readCensoredMap(paths.activeCensoredMap);
-  const manifest = readCensorManifest(paths.activeCensorManifest);
 
   let targets;
   if (opts['source-ids']) {
@@ -550,7 +551,11 @@ async function cmdCensorPrepare(cfg, opts) {
     );
   }
 
-  const prepared = [];
+  const manifest = opts['source-ids']
+    ? readCensorManifest(paths.activeCensorManifest)
+    : { version: 1, items: {} };
+
+  const stagedEntries = [];
   for (const prod of targets) {
     const sid = prod.source_id;
     const expectedUrls = (prod.image_urls || []).slice(0, cfg.maxListingImages);
@@ -568,33 +573,65 @@ async function cmdCensorPrepare(cfg, opts) {
       localFiles = localFiles.slice(0, expectedUrls.length);
     }
 
-    const itemInputDir = safeChildPath(paths.censorInput, sid, '打码商品输入目录');
-    const stagedNames = [];
-    await replaceDirAtomic(itemInputDir, async stagingDir => {
-      for (let i = 0; i < localFiles.length; i++) {
-        const ext = (extname(localFiles[i]) || '.jpg').toLowerCase();
-        const fileName = `${String(i).padStart(2, '0')}${ext}`;
-        const dest = safeChildPath(stagingDir, fileName, '待打码图片');
-        writeFileAtomic(dest, readFileSync(localFiles[i]));
-        stagedNames.push(fileName);
+    const filePairs = [];
+    for (let i = 0; i < localFiles.length; i++) {
+      const ext = (extname(localFiles[i]) || '.jpg').toLowerCase();
+      if (!CENSOR_SUPPORTED_EXTS.has(ext)) {
+        throw new Error(`货源 ${sid} 的图片格式 "${ext}" 不受 image-censor 支持（仅支持 png/jpg/jpeg/webp/bmp），请先转换格式或人工处理`);
+      }
+      filePairs.push({ src: localFiles[i], name: `${String(i).padStart(2, '0')}${ext}` });
+    }
+    stagedEntries.push({ prod, sid, filePairs });
+  }
+
+  const prepared = [];
+  if (!opts['source-ids']) {
+    // 整批准备时原子重建 activeCensorInput，清除已完成商品的残留待打码目录
+    await replaceDirAtomic(paths.activeCensorInput, async stagingRoot => {
+      for (const { prod, sid, filePairs } of stagedEntries) {
+        const subDir = safeChildPath(stagingRoot, sid, '打码商品输入目录');
+        for (const { src, name } of filePairs) {
+          writeFileAtomic(safeChildPath(subDir, name, '待打码图片'), readFileSync(src));
+        }
+        const stagedNames = filePairs.map(x => x.name);
+        manifest.items[sid] = {
+          source_image_urls: prod.image_urls,
+          files: stagedNames,
+          staged_at: new Date().toISOString(),
+        };
+        prepared.push({
+          source_id: sid,
+          name: prod.name,
+          files: stagedNames,
+          dir: safeChildPath(paths.activeCensorInput, sid, '打码商品输入目录'),
+        });
       }
     });
-
-    manifest.items[sid] = {
-      source_image_urls: prod.image_urls,
-      files: stagedNames,
-      staged_at: new Date().toISOString(),
-    };
-    prepared.push({ source_id: sid, name: prod.name, files: stagedNames, dir: itemInputDir });
+  } else {
+    for (const { prod, sid, filePairs } of stagedEntries) {
+      const itemInputDir = safeChildPath(paths.activeCensorInput, sid, '打码商品输入目录');
+      await replaceDirAtomic(itemInputDir, async stagingDir => {
+        for (const { src, name } of filePairs) {
+          writeFileAtomic(safeChildPath(stagingDir, name, '待打码图片'), readFileSync(src));
+        }
+      });
+      const stagedNames = filePairs.map(x => x.name);
+      manifest.items[sid] = {
+        source_image_urls: prod.image_urls,
+        files: stagedNames,
+        staged_at: new Date().toISOString(),
+      };
+      prepared.push({ source_id: sid, name: prod.name, files: stagedNames, dir: itemInputDir });
+    }
   }
 
   writeFileAtomic(paths.activeCensorManifest, JSON.stringify(manifest, null, 2) + '\n');
   return {
     ok: true, action: 'censor-prepare', batch: opts.batch, mock,
     prepared_count: prepared.length,
-    censor_input: paths.censorInput,
-    censored_dir: paths.censoredDir,
-    censored_review: paths.censoredReview,
+    censor_input: paths.activeCensorInput,
+    censored_dir: paths.activeCensoredDir,
+    censored_review: paths.activeCensoredReview,
     items: prepared,
   };
 }
@@ -636,13 +673,13 @@ async function cmdCensorUpload(cfg, opts) {
       throw new Error(`货源 ${sid} 的上游图片已在 fetch 中变更，旧打码图已失效，请重新执行 censor-prepare 与打码复查`);
     }
 
-    const itemOutDir = safeChildPath(paths.censoredDir, sid, '打码输出商品目录');
+    const itemOutDir = safeChildPath(paths.activeCensoredDir, sid, '打码输出商品目录');
     const startIdx = flatLocalPaths.length;
     for (const fileName of entry.files) {
       const full = safeChildPath(itemOutDir, fileName, '打码输出图片');
       const st = lstatSync(full, { throwIfNoEntry: false });
       if (!st || st.isSymbolicLink() || !st.isFile() || st.size <= 0) {
-        throw new Error(`未找到已打码图片 ${full}，请先运行 image-censor 输出至 ${paths.censoredDir}`);
+        throw new Error(`未找到已打码图片 ${full}，请先运行 image-censor 输出至 ${paths.activeCensoredDir}`);
       }
       flatLocalPaths.push(full);
     }

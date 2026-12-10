@@ -190,6 +190,12 @@ export function batchPaths(cfg, batch, { mock = false } = {}) {
   const mockReviewState = safeChildPath(dir, 'mock_review-state.json', '模拟复核状态文件');
   const mockReview = safeChildPath(dir, 'mock_review.csv', '模拟复核表文件');
   const mockDrafts = safeChildPath(dir, 'mock_drafts', '模拟草稿目录');
+  const censorInput = safeChildPath(dir, 'censor_input', '打码输入目录');
+  const censoredDir = safeChildPath(dir, 'censored', '打码输出目录');
+  const censoredReview = safeChildPath(dir, 'censored_review', '打码复查目录');
+  const mockCensorInput = safeChildPath(dir, 'mock_censor_input', '模拟打码输入目录');
+  const mockCensoredDir = safeChildPath(dir, 'mock_censored', '模拟打码输出目录');
+  const mockCensoredReview = safeChildPath(dir, 'mock_censored_review', '模拟打码复查目录');
   const censoredMap = safeChildPath(dir, 'censored-images.json', '打码图映射文件');
   const mockCensoredMap = safeChildPath(dir, 'mock_censored-images.json', '模拟打码图映射文件');
   const censorManifest = safeChildPath(dir, 'censor-manifest.json', '打码清单文件');
@@ -199,9 +205,12 @@ export function batchPaths(cfg, batch, { mock = false } = {}) {
     products: safeChildPath(dir, 'products.jsonl', '商品列表文件'),
     batchMeta: safeChildPath(dir, 'batch-meta.json', '批次元数据文件'),
     cache: safeChildPath(dir, 'cache', '缓存目录'),
-    censorInput: safeChildPath(dir, 'censor_input', '打码输入目录'),
-    censoredDir: safeChildPath(dir, 'censored', '打码输出目录'),
-    censoredReview: safeChildPath(dir, 'censored_review', '打码复查目录'),
+    censorInput,
+    censoredDir,
+    censoredReview,
+    mockCensorInput,
+    mockCensoredDir,
+    mockCensoredReview,
     gen,
     mockGen,
     reviewState,
@@ -220,5 +229,8 @@ export function batchPaths(cfg, batch, { mock = false } = {}) {
     activeDrafts: mock ? mockDrafts : drafts,
     activeCensoredMap: mock ? mockCensoredMap : censoredMap,
     activeCensorManifest: mock ? mockCensorManifest : censorManifest,
+    activeCensorInput: mock ? mockCensorInput : censorInput,
+    activeCensoredDir: mock ? mockCensoredDir : censoredDir,
+    activeCensoredReview: mock ? mockCensoredReview : censoredReview,
   };
 }
