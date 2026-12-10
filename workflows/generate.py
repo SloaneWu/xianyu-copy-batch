@@ -1,6 +1,7 @@
 # Antigravity run_workflow 入口脚本：分块并发调度只读 research 子代理生成闲鱼 SEO 文案，支持 mock_gen 物理隔离、输入指纹校验与原子写断点。
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -11,9 +12,22 @@ from pathlib import Path
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 OS_ROOT_SYMLINKS = {"/tmp", "/var", "/etc"}
+SALE_MODES = ("spot", "preorder")
+MODE_INSTRUCTIONS = {
+    "spot": (
+        "本批次属于【回国现货 / 随身带回】业务：按现货或 1 月底回国发出场景撰写；"
+        "若识别出商品明显属于超长周期无现货预售，则写入 risk_flags 提醒人工核实。"
+    ),
+    "preorder": (
+        "本批次属于【日本官方渠道提前预定 / 预售】业务：允许商品处于官方通贩预约期或未来数月发货周期，"
+        "不要仅因预售、未到货或等待官方发货周期而写入 risk_flags（若官方页面标注的发货年份或时间存在笔误疑点，"
+        "写入 uncertain_points 并在正文如实说明预计发期或标注 [待核实] 即可）。"
+        "首行钩子与正文请使用自然真诚的“日本官方渠道提前预定 / 个人拼单多订转出”口吻，不要写“国内现货秒发”或“1月底带回”。"
+    ),
+}
 TITLE_INTENTS = ("precise", "scarcity", "scene")
 FACT_KEYS = ("brand_or_ip", "official_name", "spec", "official_price", "event")
-VALID_MOCK_MODES = {"ok", "agent_error", "bad_schema", "risk_flag", "exhaust_repair", "repair_then_ok"}
+VALID_MOCK_MODES = {"ok", "agent_error", "bad_schema", "risk_flag", "needs_censor", "exhaust_repair", "repair_then_ok"}
 SPEC_FILES = (
     "schema/seo_copy.schema.json",
     "prompts/seo_agent.md",
@@ -183,8 +197,13 @@ def load_settings(root, wf_args):
     raw_chunk = wf_args["chunk"] if wf_args.get("chunk") is not None else cfg["CHUNK"]
     raw_repair = wf_args["max_repair"] if wf_args.get("max_repair") is not None else cfg["MAX_REPAIR"]
 
+    default_sale_mode = str(cfg.get("DEFAULT_SALE_MODE") or "spot").strip().lower()
+    if default_sale_mode not in SALE_MODES:
+        raise ValueError(f'配置 DEFAULT_SALE_MODE 只能是 {" / ".join(SALE_MODES)}，当前为 "{default_sale_mode}"')
+
     return {
         "data_dir": data_dir,
+        "default_sale_mode": default_sale_mode,
         "agent_type": str(wf_args.get("agent_type") or cfg["AGENT_TYPE"]).strip(),
         "agent_model": str(wf_args.get("agent_model") or cfg["AGENT_MODEL"]).strip(),
         "chunk": _parse_int_opt(raw_chunk, "chunk", 1),
@@ -258,19 +277,46 @@ def is_safe_local_image(file_path, cache_dir=None):
         return False
 
 
-def compute_input_fingerprint(product, spec_digest, cache_dir=None):
+def resolve_sale_mode(batch_dir, cfg, wf_args):
+    raw = wf_args.get("sale_mode")
+    if raw is None:
+        meta_path = safe_child_path(batch_dir, "batch-meta.json", "批次元数据文件")
+        if meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict) and meta.get("sale_mode"):
+                raw = meta["sale_mode"]
+    mode = str(raw if raw is not None else cfg["default_sale_mode"]).strip().lower()
+    if mode not in SALE_MODES:
+        raise ValueError(f'售卖模式 sale_mode 只能是 {" / ".join(SALE_MODES)}，当前为 "{mode}"')
+    return mode
+
+
+def _normalize_price_jpy(raw_val):
+    if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+        return None
+    if not math.isfinite(raw_val):
+        return None
+    if isinstance(raw_val, float) and raw_val.is_integer():
+        return int(raw_val)
+    return raw_val
+
+
+def compute_input_fingerprint(product, spec_digest, cache_dir=None, sale_mode="spot"):
     local_hashes = []
     for p_str in product.get("local_images") or []:
         if is_safe_local_image(p_str, cache_dir):
             local_hashes.append(hashlib.sha256(Path(p_str).read_bytes()).hexdigest())
         else:
             local_hashes.append(f"missing:{p_str}")
+    norm_mode = str(sale_mode or "spot").strip().lower() or "spot"
     payload = {
         "image_urls": product.get("image_urls") or [],
         "local_image_sha256s": local_hashes,
         "name": product.get("name") or "",
         "official_excerpt": product.get("official_excerpt") or "",
+        "price_jpy": _normalize_price_jpy(product.get("price_jpy")),
         "product_url": product.get("product_url") or "",
+        "sale_mode": norm_mode,
         "spec_digest": spec_digest,
     }
     canonical = escape_lone_surrogates(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
@@ -306,15 +352,19 @@ def validate_seo_copy_shape(copy):
     for k in ("core", "slang", "longtail"):
         if not isinstance(kw.get(k), list) or not all(isinstance(x, str) for x in kw[k]):
             return False
+    if "needs_censor" in copy and not isinstance(copy["needs_censor"], bool):
+        return False
+    if "censor_reason" in copy and not isinstance(copy["censor_reason"], str):
+        return False
     return True
 
 
-def run_node_check(root, copy_obj, data_dir):
+def run_node_check(root, copy_obj, data_dir, sale_mode="spot"):
     env = dict(os.environ)
     env["DATA_DIR"] = str(data_dir)
     stdin_payload = escape_lone_surrogates(json.dumps(copy_obj, ensure_ascii=False))
     proc = subprocess.run(
-        ["node", str(root / "cli.mjs"), "check", "--input", "-"],
+        ["node", str(root / "cli.mjs"), "check", "--mode", sale_mode, "--input", "-"],
         input=stdin_payload,
         text=True,
         capture_output=True,
@@ -335,13 +385,18 @@ def run_node_check(root, copy_obj, data_dir):
     raise RuntimeError(f"cli.mjs check 执行异常 (code={proc.returncode}): {details}")
 
 
-def build_product_brief(product, cache_dir=None):
+def build_product_brief(product, cache_dir=None, sale_mode="spot"):
+    mode_label = "preorder（日本官方渠道提前预定/预售）" if sale_mode == "preorder" else "spot（回国现货）"
     lines = [
         "## 待生成商品输入",
         f"- 货源 ID: {sanitize_utf8_text(product['source_id'])}",
+        f"- 本批次售卖模式: {mode_label}",
         f"- 系统品名: {sanitize_utf8_text(product['name'])}",
-        f"- 官网/参考链接: {sanitize_utf8_text(product.get('product_url') or '无')}",
     ]
+    price_jpy = _normalize_price_jpy(product.get("price_jpy"))
+    if price_jpy is not None and price_jpy > 0:
+        lines.append(f"- 货源登记日元原价: {price_jpy} 日元（来自系统记录，可直接参考）")
+    lines.append(f"- 官网/参考链接: {sanitize_utf8_text(product.get('product_url') or '无')}")
     safe_imgs = [p for p in (product.get("local_images") or []) if is_safe_local_image(p, cache_dir)]
     if safe_imgs:
         lines.append("- 已缓存本地商品图片（请先用 read_file 查看）：")
@@ -394,6 +449,8 @@ def mock_turn(product, mode, round_idx):
         },
         "uncertain_points": ["具体角色批次待核对实物封面"],
         "risk_flags": ["疑似超长预售无现货商品"] if mode == "risk_flag" else [],
+        "needs_censor": mode == "needs_censor",
+        "censor_reason": "主图角色上身裸露区域需打码" if mode == "needs_censor" else "",
     }
     if mode == "exhaust_repair" or (mode == "repair_then_ok" and round_idx == 0):
         base["titles"][0]["text"] = "碧蓝档案全网最低价" + ("超长修饰词" * 7)
@@ -413,6 +470,7 @@ SPEC_DIGEST = compute_spec_digest(ROOT, CFG)
 BATCH_DIR = safe_child_path(CFG["data_dir"], batch, "批次名")
 PRODUCTS_PATH = safe_child_path(BATCH_DIR, "products.jsonl", "商品列表文件")
 CACHE_DIR = safe_child_path(BATCH_DIR, "cache", "缓存目录")
+SALE_MODE = resolve_sale_mode(BATCH_DIR, CFG, wf_args)
 
 force = bool(wf_args.get("force", False))
 mock = bool(wf_args.get("mock", False))
@@ -433,7 +491,9 @@ if not PRODUCTS_PATH.exists():
 
 COPY_SCHEMA = json.loads((ROOT / "schema" / "seo_copy.schema.json").read_text(encoding="utf-8"))
 SEO_PROMPT = (ROOT / "prompts" / "seo_agent.md").read_text(encoding="utf-8").strip()
-ADAPTER_PROMPT = (ROOT / "prompts" / "batch_adapter.md").read_text(encoding="utf-8").strip().format(**CFG)
+ADAPTER_PROMPT = (ROOT / "prompts" / "batch_adapter.md").read_text(encoding="utf-8").strip().format(
+    mode_instructions=MODE_INSTRUCTIONS[SALE_MODE], **CFG
+)
 REPAIR_TEMPLATE = (ROOT / "prompts" / "repair.md").read_text(encoding="utf-8").strip()
 STANDING_INSTRUCTIONS = f"{SEO_PROMPT}\n\n---\n\n{ADAPTER_PROMPT}"
 
@@ -457,7 +517,7 @@ for prod in all_products:
     effective_mock_mode = (mock_modes.get(sid) or prod.get("mock_mode") or "ok") if mock else None
     if mock and effective_mock_mode not in VALID_MOCK_MODES:
         raise ValueError(f'商品 {sid} 的 mock_mode "{effective_mock_mode}" 非法')
-    fp = compute_input_fingerprint(prod, SPEC_DIGEST, CACHE_DIR if CACHE_DIR.exists() else None)
+    fp = compute_input_fingerprint(prod, SPEC_DIGEST, CACHE_DIR if CACHE_DIR.exists() else None, SALE_MODE)
     existing_file = safe_child_path(OUT_DIR, f"{sid}.json", "生成结果文件")
     can_skip_mock = (not mock) or (effective_mock_mode == "ok")
     if not force and can_skip_mock and existing_file.exists():
@@ -482,7 +542,7 @@ for prod in all_products:
             pass
     todo.append((prod, fp))
 
-log(f"批次 {batch}: 共 {len(all_products)} 件，跳过指纹匹配的已完成(ok) {skipped_ok} 件，本次待处理 {len(todo)} 件 (mock={mock})")
+log(f"批次 {batch} (mode={SALE_MODE}): 共 {len(all_products)} 件，跳过指纹匹配的已完成(ok) {skipped_ok} 件，本次待处理 {len(todo)} 件 (mock={mock})")
 
 
 async def process_one(entry):
@@ -503,7 +563,7 @@ async def process_one(entry):
                 type_name=CFG["agent_type"],
                 model=CFG["agent_model"],
             )
-        prompt = build_product_brief(product, CACHE_DIR if CACHE_DIR.exists() else None)
+        prompt = build_product_brief(product, CACHE_DIR if CACHE_DIR.exists() else None, SALE_MODE)
         status = "failed"
         error_msg = None
         for round_idx in range(CFG["max_repair"] + 1):
@@ -514,7 +574,7 @@ async def process_one(entry):
             else:
                 raw_copy = await worker(prompt, schema=COPY_SCHEMA)
 
-            checked = run_node_check(ROOT, raw_copy, CFG["data_dir"])
+            checked = run_node_check(ROOT, raw_copy, CFG["data_dir"], SALE_MODE)
             has_schema_err = any(v.get("code") == "SCHEMA" for v in checked["violations"])
             cur_check = {"violations": checked["violations"], "warnings": checked["warnings"]}
             last_check = cur_check
@@ -578,6 +638,7 @@ for start_i in range(0, len(todo), CFG["chunk"]):
 
 summary = {
     "batch": batch,
+    "sale_mode": SALE_MODE,
     "mock": mock,
     "output_dir": str(OUT_DIR),
     "total": len(all_products),

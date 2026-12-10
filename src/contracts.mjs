@@ -70,17 +70,21 @@ export function isSafeLocalImage(filePath, cacheDir = null) {
   }
 }
 
-/** 计算单个商品的输入指纹（涵盖品名、链接、远程图列表、本地缓存图字节哈希、官网摘要与规则版本） */
-export function computeInputFingerprint(product, specDigest, cacheDir = null) {
+/** 计算单个商品的输入指纹（涵盖品名、日元原价、链接、远程图列表、本地缓存图字节哈希、官网摘要、售卖模式与规则版本） */
+export function computeInputFingerprint(product, specDigest, cacheDir = null, opts = {}) {
   const localHashes = (product.local_images || []).map(p =>
     isSafeLocalImage(p, cacheDir) ? sha256Hex(readFileSync(p)) : `missing:${p}`
   );
+  const priceJpy = typeof product.price_jpy === 'number' && Number.isFinite(product.price_jpy) ? product.price_jpy : null;
+  const saleMode = String(opts.saleMode || 'spot').trim().toLowerCase() || 'spot';
   const canonical = JSON.stringify({
     image_urls: product.image_urls || [],
     local_image_sha256s: localHashes,
     name: product.name || '',
     official_excerpt: product.official_excerpt || '',
+    price_jpy: priceJpy,
     product_url: product.product_url || '',
+    sale_mode: saleMode,
     spec_digest: specDigest,
   });
   return sha256Hex(canonical);
@@ -110,6 +114,8 @@ export function validateSeoCopy(copy) {
     need(isStrArray(copy.keywords[k]), `keywords.${k} 必须是字符串数组`);
   need(isStrArray(copy.uncertain_points), 'uncertain_points 必须是字符串数组');
   need(isStrArray(copy.risk_flags), 'risk_flags 必须是字符串数组');
+  if (copy.needs_censor !== undefined) need(typeof copy.needs_censor === 'boolean', 'needs_censor 必须是布尔值');
+  if (copy.censor_reason !== undefined) need(typeof copy.censor_reason === 'string', 'censor_reason 必须是字符串');
   return errors;
 }
 
@@ -128,6 +134,8 @@ export function normalizeSeoCopy(copy) {
     keywords: { core: dedupe(copy.keywords.core), slang: dedupe(copy.keywords.slang), longtail: dedupe(copy.keywords.longtail) },
     uncertain_points: clean(copy.uncertain_points),
     risk_flags: clean(copy.risk_flags),
+    needs_censor: Boolean(copy.needs_censor),
+    censor_reason: copy.needs_censor ? String(copy.censor_reason ?? '').trim() : '',
   };
 }
 

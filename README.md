@@ -30,7 +30,7 @@ xianyu-copy-batch/
 ├── workflows/
 │   └── generate.py           # Antigravity run_workflow 分块并发 + 规则驱动有限修正闭环
 ├── prompts/                  # seo_agent.md | batch_adapter.md | repair.md
-├── templates/common.md       # 固定追加到每条商品详情末尾的回国与快递包装说明
+├── templates/                # common.md（回国现货）| preorder.md（提前预定/预售）
 ├── rules/                    # banned_words.txt | allow_words.txt
 └── test/                     # 默认完全离线的回归测试 + 青森宿主机可选集成测试
 ```
@@ -49,14 +49,22 @@ node scripts/aomori-ops.mjs login
 ### 2. 批处理全流程
 
 ```bash
-# 阶段 A：拉取指定项目的货源并缓存商品图与官网摘要
-node cli.mjs fetch --batch project-48 --project 48
+# 阶段 A：按项目或按货源 ID 区间拉取，并指定售卖模式（spot 回国现货 / preorder 提前预定）
+node cli.mjs fetch --batch project-48 --project 48 --mode spot
+# 或按 ID 区间拉取预售商品：
+node cli.mjs fetch --batch ids-766-768 --source-ids 766-768 --mode preorder
 
 # 阶段 B：在 Antigravity 对话中调用 run_workflow 执行 workflows/generate.py
-# 参数示例：Args={"batch": "project-48"}（仅当商品素材与规则指纹完全未变且已 ok 时才跳过）
+# 参数示例：Args={"batch": "ids-766-768"}（自动读取 batch-meta.json 中的 sale_mode）
 
-# 阶段 C：合成通用发货模板，导出带 UTF-8 BOM 的人工复核表 data/project-48/review.csv
-node cli.mjs export --batch project-48
+# 阶段 B.5（可选，当商品被标记 needs_censor=true 时）：图片打码与图床闭环
+node cli.mjs censor-prepare --batch ids-766-768
+# 使用 image-censor 技能对 data/ids-766-768/censor_input 打码输出到 censored/，并逐张打开 censored_review/ 红网格复查补框确认无漏遮后：
+node cli.mjs censor-upload --batch ids-766-768 --reviewed
+# （若某件商品系 AI 误报需打码，可执行：node cli.mjs censor-skip --batch ids-766-768 --source-id <sid>）
+
+# 阶段 C：合成对应售卖模式模板，导出带 UTF-8 BOM 的人工复核表 data/<batch>/review.csv
+node cli.mjs export --batch ids-766-768
 ```
 
 用 Excel / Numbers 打开 `data/project-48/review.csv`：
@@ -90,6 +98,6 @@ npm test
 
 ## 扩展切入点
 
-- **修改固定发货/快递说明**：编辑 `templates/common.md` 后执行 `export`（此前依赖默认正文的已批准行会自动标记重审）。
+- **修改固定发货/快递说明**：编辑 `templates/common.md`（现货）或 `templates/preorder.md`（预售）后执行 `export`（此前依赖默认正文的已批准行会自动标记重审）。
 - **增删违禁词或放行词**：编辑 `rules/banned_words.txt` 或 `rules/allow_words.txt`（规则变更会自动触发 `input_fingerprint` 更新）。
 - **切换外部大模型 API**：按 `src/contracts.mjs` 的 `validateGenResult` 契约原子写入 `data/<batch>/gen/<source_id>.json` 即可无缝复用下游全部命令。

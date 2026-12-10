@@ -1,7 +1,7 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["facts", "category", "cover_stickers", "titles", "body", "hashtags", "keywords", "uncertain_points", "risk_flags"],
+  "required": ["facts", "category", "cover_stickers", "titles", "body", "hashtags", "keywords", "uncertain_points", "risk_flags", "needs_censor", "censor_reason"],
   "properties": {
     "facts": {
       "type": "object",
@@ -51,6 +51,14 @@
       }
     },
     "uncertain_points": { "type": "array", "items": { "type": "string" } },
-    "risk_flags": { "type": "array", "items": { "type": "string" } }
+    "risk_flags": { "type": "array", "items": { "type": "string" } },
+    "needs_censor": {
+      "type": "boolean",
+      "description": "商品参考图是否含需走 image-censor 打码的二次元擦边/成人向暴露画面"
+    },
+    "censor_reason": {
+      "type": "string",
+      "description": "需要打码时的简要部位与位置说明（严禁露骨描写）；needs_censor 为 false 时为空字符串"
+    }
   }
 }

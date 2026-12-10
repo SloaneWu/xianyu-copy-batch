@@ -132,8 +132,15 @@ export function readGenResults(genDir) {
   return map;
 }
 
-export const REVIEW_HEADERS = [
+export const REQUIRED_REVIEW_HEADERS = [
   'source_id', 'project_id', 'name', 'status', 'risk_flags',
+  'title_1', 'title_2', 'title_3', 'chosen_title',
+  'content', 'hashtags', 'keywords', 'category_suggestion', 'stickers', 'uncertain_points',
+  'images', 'user_name', 'price_yuan', 'channel_cat_id', 'stock', 'express_fee_yuan', 'approve',
+];
+
+export const REVIEW_HEADERS = [
+  'source_id', 'project_id', 'name', 'status', 'risk_flags', 'censor_status', 'censor_reason',
   'title_1', 'title_2', 'title_3', 'chosen_title',
   'content', 'hashtags', 'keywords', 'category_suggestion', 'stickers', 'uncertain_points',
   'images', 'user_name', 'price_yuan', 'channel_cat_id', 'stock', 'express_fee_yuan', 'approve',
@@ -171,6 +178,43 @@ export function writeReviewState(path, state) {
     version: 1,
     exported_ids: Array.isArray(state?.exported_ids) ? state.exported_ids : [],
     items: state?.items || {},
+  }, null, 2) + '\n');
+}
+
+export function readBatchMeta(path) {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) return null;
+  if (st.isSymbolicLink() || !st.isFile()) throw new Error(`批次元数据文件非法或为符号链接: ${path}`);
+  const parsed = JSON.parse(readFileSync(path, 'utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`批次元数据格式非法: ${path}`);
+  }
+  return parsed;
+}
+
+export function writeBatchMeta(path, meta) {
+  writeFileAtomic(path, JSON.stringify({
+    version: 1,
+    ...meta,
+    updated_at: new Date().toISOString(),
+  }, null, 2) + '\n');
+}
+
+export function readCensoredMap(path) {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) return { version: 1, items: {} };
+  if (st.isSymbolicLink() || !st.isFile()) throw new Error(`打码图映射文件非法或为符号链接: ${path}`);
+  const parsed = JSON.parse(readFileSync(path, 'utf8'));
+  return {
+    version: 1,
+    items: parsed?.items && typeof parsed.items === 'object' && !Array.isArray(parsed.items) ? parsed.items : {},
+  };
+}
+
+export function writeCensoredMap(path, data) {
+  writeFileAtomic(path, JSON.stringify({
+    version: 1,
+    items: data?.items || {},
   }, null, 2) + '\n');
 }
 
@@ -339,7 +383,7 @@ export function readReviewCsv(path) {
     throw new Error('review.csv 存在重复表头列');
   }
   const headerSet = new Set(nonEmptyHeaders);
-  const missing = REVIEW_HEADERS.filter(h => !headerSet.has(h));
+  const missing = REQUIRED_REVIEW_HEADERS.filter(h => !headerSet.has(h));
   if (missing.length) {
     throw new Error(`review.csv 缺少必要表头列 (${missing.join(', ')})，请确认使用逗号分隔并保留原始表头`);
   }

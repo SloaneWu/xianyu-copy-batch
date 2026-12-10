@@ -7,7 +7,17 @@ import { fileURLToPath } from 'node:url';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+export const SALE_MODES = ['spot', 'preorder'];
 const OS_ROOT_SYMLINKS = new Set(['/tmp', '/var', '/etc']);
+
+/** 校验售卖模式（spot 回国现货 / preorder 提前预定） */
+export function assertSaleMode(value, label = '售卖模式') {
+  const s = String(value ?? '').trim().toLowerCase();
+  if (!SALE_MODES.includes(s)) {
+    throw new Error(`${label} "${value ?? ''}" 非法：仅支持 ${SALE_MODES.join(' / ')}`);
+  }
+  return s;
+}
 
 /** 统一单段标识符校验（与 Python 端保持一致，拒绝 . / .. / 路径分隔符 / 控制字符） */
 export function assertSafeId(value, label = '标识符') {
@@ -161,6 +171,7 @@ export function loadConfig(overrides = {}) {
     contentMin,
     contentMax,
     maxListingImages: intRange('MAX_LISTING_IMAGES', 1, 9),
+    defaultSaleMode: oneOf('DEFAULT_SALE_MODE', SALE_MODES),
     defaultUserName,
     defaultExpressFeeYuan: optMoney('DEFAULT_EXPRESS_FEE_YUAN', 0),
     defaultStock: optStock('DEFAULT_STOCK'),
@@ -179,21 +190,35 @@ export function batchPaths(cfg, batch, { mock = false } = {}) {
   const mockReviewState = safeChildPath(dir, 'mock_review-state.json', '模拟复核状态文件');
   const mockReview = safeChildPath(dir, 'mock_review.csv', '模拟复核表文件');
   const mockDrafts = safeChildPath(dir, 'mock_drafts', '模拟草稿目录');
+  const censoredMap = safeChildPath(dir, 'censored-images.json', '打码图映射文件');
+  const mockCensoredMap = safeChildPath(dir, 'mock_censored-images.json', '模拟打码图映射文件');
+  const censorManifest = safeChildPath(dir, 'censor-manifest.json', '打码清单文件');
+  const mockCensorManifest = safeChildPath(dir, 'mock_censor-manifest.json', '模拟打码清单文件');
   return {
     dir,
     products: safeChildPath(dir, 'products.jsonl', '商品列表文件'),
+    batchMeta: safeChildPath(dir, 'batch-meta.json', '批次元数据文件'),
     cache: safeChildPath(dir, 'cache', '缓存目录'),
+    censorInput: safeChildPath(dir, 'censor_input', '打码输入目录'),
+    censoredDir: safeChildPath(dir, 'censored', '打码输出目录'),
+    censoredReview: safeChildPath(dir, 'censored_review', '打码复查目录'),
     gen,
     mockGen,
     reviewState,
     review,
     drafts,
+    censoredMap,
+    censorManifest,
     mockReviewState,
     mockReview,
     mockDrafts,
+    mockCensoredMap,
+    mockCensorManifest,
     activeGen: mock ? mockGen : gen,
     activeReviewState: mock ? mockReviewState : reviewState,
     activeReview: mock ? mockReview : review,
     activeDrafts: mock ? mockDrafts : drafts,
+    activeCensoredMap: mock ? mockCensoredMap : censoredMap,
+    activeCensorManifest: mock ? mockCensorManifest : censorManifest,
   };
 }

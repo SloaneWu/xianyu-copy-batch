@@ -13,13 +13,15 @@ const CONTACT_PATTERNS = [
   { re: /(?<!\d)\d{6,11}(?!\d)/, what: '疑似 QQ/账号数字串' },
 ];
 
-let cachedDefaultCommon = null;
-function defaultCommonTemplate() {
-  if (cachedDefaultCommon === null) {
-    const p = join(ROOT, 'templates', 'common.md');
-    cachedDefaultCommon = existsSync(p) ? readFileSync(p, 'utf8').replace(/\r\n?/g, '\n').trim() : '';
+const cachedDefaultTemplates = new Map();
+function defaultCommonTemplate(saleMode = 'spot') {
+  const mode = saleMode === 'preorder' ? 'preorder' : 'spot';
+  if (!cachedDefaultTemplates.has(mode)) {
+    const file = mode === 'preorder' ? 'preorder.md' : 'common.md';
+    const p = join(ROOT, 'templates', file);
+    cachedDefaultTemplates.set(mode, existsSync(p) ? readFileSync(p, 'utf8').replace(/\r\n?/g, '\n').trim() : '');
   }
-  return cachedDefaultCommon;
+  return cachedDefaultTemplates.get(mode);
 }
 
 /** 统一扫描前规范化：NFKC 折叠全角/兼容字符、剥离零宽与软连字符、转小写 */
@@ -139,7 +141,7 @@ export function checkCopy(rawCopy, cfg, lists, opts = {}) {
   if (!copy.body) {
     violations.push({ code: 'EMPTY_FIELD', field: 'body', detail: '正文为空' });
   } else {
-    const common = opts.commonText !== undefined ? String(opts.commonText).trim() : defaultCommonTemplate();
+    const common = opts.commonText !== undefined ? String(opts.commonText).trim() : defaultCommonTemplate(opts.saleMode || 'spot');
     const assembled = [copy.body, common, copy.hashtags.join(' ')].filter(Boolean).join('\n\n');
     if (assembled.length < cfg.contentMin || assembled.length > cfg.contentMax) {
       violations.push({
@@ -165,6 +167,15 @@ export function checkCopy(rawCopy, cfg, lists, opts = {}) {
   if (allKeywords.length < cfg.keywordMin || allKeywords.length > cfg.keywordMax)
     violations.push({ code: 'KEYWORD_COUNT', field: 'keywords', detail: `需要 ${cfg.keywordMin}–${cfg.keywordMax} 个（去重后），实际 ${allKeywords.length}` });
   allKeywords.forEach(k => scanText('keywords', k, lists, violations));
+
+  if (copy.censor_reason) {
+    for (const what of findContacts(copy.censor_reason)) {
+      violations.push({ code: 'CONTACT_INFO', field: 'censor_reason', detail: `含${what}` });
+    }
+  }
+  if (copy.needs_censor && !copy.censor_reason) {
+    warnings.push({ code: 'CENSOR_REASON_EMPTY', field: 'censor_reason', detail: '已标记 needs_censor=true 但未填写简要原因' });
+  }
 
   const status = violations.length || copy.risk_flags.length ? 'needs_review' : 'ok';
   return { copy, violations, warnings, status };

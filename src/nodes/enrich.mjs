@@ -454,7 +454,7 @@ function findCachedByPrefix(itemDir, prefix) {
 }
 
 async function downloadImage(urlStr, itemDir, index, cfg, netOpts) {
-  const urlHash = sha256Hex(urlStr).slice(0, 16);
+  const urlHash = sha256Hex(urlStr).slice(0, 8);
   const prefix = `img_${index}_${urlHash}.`;
   const cached = findCachedByPrefix(itemDir, prefix);
   if (cached) return cached;
@@ -540,6 +540,24 @@ export async function enrichProduct(product, cacheDir, cfg, netOpts = {}) {
 
   pruneStaleCache(itemDir, activeNames);
   return { ...product, local_images, official_excerpt, enrich_errors };
+}
+
+/** 补齐商品拟上架范围（最多 maxListingImages 张）的本地原图缓存，供打码流程使用 */
+export async function ensureListingImagesCached(product, cacheDir, cfg, netOpts = {}) {
+  const sid = assertSafeId(product.source_id, 'source_id');
+  const itemDir = safeChildPath(cacheDir, sid, 'source_id');
+  const targets = (product.image_urls || []).slice(0, cfg.maxListingImages);
+  const local_images = [];
+  const errors = [];
+  for (let i = 0; i < targets.length; i++) {
+    try {
+      const { full } = await downloadImage(targets[i], itemDir, i, cfg, netOpts);
+      local_images.push(full);
+    } catch (e) {
+      errors.push(`image[${i}]: ${e.message}`);
+    }
+  }
+  return { local_images, errors };
 }
 
 /** 固定并发池执行素材预处理 */

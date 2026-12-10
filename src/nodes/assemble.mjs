@@ -1,12 +1,50 @@
-// 确定性拼接与草稿构造：合成详情正文、校验当前批次货源归属、输出 goofish.create 草稿与待补全绑定模板。
+// 确定性拼接与草稿构造：按售卖模式合成详情正文、结合打码图映射校验归属、输出 goofish.create 草稿与待补全绑定模板。
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { assertSaleMode } from '../config.mjs';
 import { checkListing } from './rules.mjs';
 
 const INT64_MAX = 9223372036854775807n;
 
-export function loadCommonTemplate(root) {
-  return readFileSync(join(root, 'templates', 'common.md'), 'utf8').replace(/\r\n?/g, '\n').trim();
+export function loadCommonTemplate(root, saleMode = 'spot') {
+  const mode = assertSaleMode(saleMode);
+  const file = mode === 'preorder' ? 'preorder.md' : 'common.md';
+  return readFileSync(join(root, 'templates', file), 'utf8').replace(/\r\n?/g, '\n').trim();
+}
+
+function sameUrlList(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((u, i) => u === b[i]);
+}
+
+/** 结合生成结果与打码图映射，解析单件商品当前的打码状态、推荐导出图片与允许草稿图片集合 */
+export function resolveEffectiveImages(product, genResult, censorEntry, cfg) {
+  const rawUrls = Array.isArray(product?.image_urls) ? product.image_urls : [];
+  const hasUsableGen = Boolean(genResult && genResult.status !== 'failed' && genResult.copy);
+  const needsCensor = hasUsableGen ? Boolean(genResult.copy.needs_censor) : false;
+  const sameSources = Boolean(censorEntry && sameUrlList(censorEntry.source_image_urls, rawUrls));
+
+  if (sameSources && censorEntry.reviewed === true && Array.isArray(censorEntry.uploaded_urls) && censorEntry.uploaded_urls.length > 0) {
+    return {
+      censorStatus: 'censored_uploaded',
+      freshImages: censorEntry.uploaded_urls.slice(0, cfg.maxListingImages),
+      allowedImageUrls: censorEntry.uploaded_urls,
+      staleCensor: false,
+    };
+  }
+  if (sameSources && censorEntry.skipped === true) {
+    return {
+      censorStatus: 'censor_skipped',
+      freshImages: rawUrls.slice(0, cfg.maxListingImages),
+      allowedImageUrls: rawUrls,
+      staleCensor: false,
+    };
+  }
+  return {
+    censorStatus: needsCensor ? 'pending_censor' : 'not_needed',
+    freshImages: rawUrls.slice(0, cfg.maxListingImages),
+    allowedImageUrls: rawUrls,
+    staleCensor: Boolean(censorEntry && !sameSources),
+  };
 }
 
 /** 合成完整闲鱼描述：AI 正文 + 通用发货模板 + 末尾 #话题标签 */
@@ -47,10 +85,14 @@ function parsePositiveInt64(raw, label) {
  * 将人工复核后的 CSV 行与当前批次商品记录组装为 goofish.create 输入 + 待填商品 ID 的绑定模板。
  * 强制要求 product 存在于当前批次且 project_id、图片集合一致；售价与类目缺失直接拦截。
  */
-export function buildDraft(row, product, cfg, lists) {
+export function buildDraft(row, product, cfg, lists, opts = {}) {
   const errors = [];
   if (!product) {
     return { draft: null, linkTemplate: null, errors: [`货源 ${row.source_id} 不在当前批次 products.jsonl 中，请先重新执行 export`] };
+  }
+
+  if (opts.censorStatus === 'pending_censor') {
+    errors.push('该商品标记为需打码 (needs_censor=true)，尚未完成打码复查与图床上传，禁止直接导出原图草稿（请先按 image-censor 复查后执行 censor-upload --reviewed，如系误报可执行 censor-skip）');
   }
 
   const rowProj = String(row.project_id ?? '').trim();
@@ -87,12 +129,13 @@ export function buildDraft(row, product, cfg, lists) {
     errors.push('库存 stock 必须是 1–399960 的整数');
   }
 
-  const allowedImages = new Set(product.image_urls || []);
+  const effectivePool = Array.isArray(opts.allowedImageUrls) ? opts.allowedImageUrls : (product.image_urls || []);
+  const allowedImages = new Set(effectivePool);
   const rawImages = String(row.images || '').split('|').map(s => s.trim()).filter(Boolean);
   if (rawImages.length > cfg.maxListingImages) {
     errors.push(`商品图片最多允许 ${cfg.maxListingImages} 张，当前填写了 ${rawImages.length} 张`);
   }
-  const urls = (rawImages.length ? rawImages : (product.image_urls || [])).slice(0, cfg.maxListingImages);
+  const urls = (rawImages.length ? rawImages : effectivePool).slice(0, cfg.maxListingImages);
   if (!urls.length) errors.push('至少需要 1 张商品远程图片 URL');
   for (const u of urls) {
     if (u.length > 4096) {
@@ -105,7 +148,11 @@ export function buildDraft(row, product, cfg, lists) {
       else if (parsed.username || parsed.password) errors.push(`图片 URL 不允许携带认证信息：${u}`);
     } catch { errors.push(`无效图片 URL：${u}`); }
     if (!allowedImages.has(u)) {
-      errors.push(`图片 URL 不属于当前批次货源：${u}（若货源已换图，请重新执行 export 并复核）`);
+      errors.push(
+        opts.censorStatus === 'censored_uploaded'
+          ? `图片 URL 不属于当前已登记的打码图列表：${u}（禁止回填未打码原图，请先重新执行 export）`
+          : `图片 URL 不属于当前批次货源：${u}（若货源已换图，请重新执行 export 并复核）`
+      );
     }
   }
 

@@ -1,25 +1,30 @@
 #!/usr/bin/env node
-// CLI 主入口：fetch | check | export | drafts | link-payload | status
+// CLI 主入口：fetch | check | export | drafts | link-payload | status | censor-prepare | censor-upload | censor-skip
 import { readFileSync, readdirSync, existsSync, unlinkSync, lstatSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { ROOT, loadConfig, batchPaths, assertSafeId, safeChildPath } from './src/config.mjs';
+import { extname, resolve } from 'node:path';
+import { ROOT, loadConfig, batchPaths, assertSafeId, assertSaleMode, safeChildPath } from './src/config.mjs';
+import { isSafeLocalImage } from './src/contracts.mjs';
 import { loadWordLists, checkCopy } from './src/nodes/rules.mjs';
-import { loadCommonTemplate, assembleContent, buildDraft, buildLinkPayload } from './src/nodes/assemble.mjs';
-import { fetchProducts, previewGoofishDraft, previewGoofishLink } from './src/sources/aomori.mjs';
-import { enrichAll } from './src/nodes/enrich.mjs';
+import { loadCommonTemplate, assembleContent, resolveEffectiveImages, buildDraft, buildLinkPayload } from './src/nodes/assemble.mjs';
+import { parseSourceIdsSpec, fetchProducts, previewGoofishDraft, previewGoofishLink, uploadCensoredImages } from './src/sources/aomori.mjs';
+import { enrichAll, ensureListingImagesCached } from './src/nodes/enrich.mjs';
 import {
   writeFileAtomic, replaceDirAtomic, writeJsonl, readJsonl, readGenResults,
   writeReviewCsv, readReviewCsv, readReviewState, writeReviewState, syncCsvIntoReviewState, isApprovedFlag,
+  readBatchMeta, writeBatchMeta, readCensoredMap, writeCensoredMap,
 } from './src/store.mjs';
 
-const BOOL_FLAGS = new Set(['skip-enrich', 'overwrite', 'mock']);
+const BOOL_FLAGS = new Set(['skip-enrich', 'overwrite', 'mock', 'all', 'reviewed']);
 const ALLOWED_OPTS = {
-  fetch: new Set(['batch', 'project', 'fixture', 'limit', 'skip-enrich']),
-  check: new Set(['input']),
-  export: new Set(['batch', 'overwrite', 'mock']),
-  drafts: new Set(['batch', 'mock']),
-  'link-payload': new Set(['batch', 'source-id', 'goofish-product-id', 'mock']),
-  status: new Set(['batch', 'mock']),
+  fetch: new Set(['batch', 'project', 'source-ids', 'fixture', 'limit', 'skip-enrich', 'mode']),
+  check: new Set(['input', 'mode']),
+  export: new Set(['batch', 'overwrite', 'mock', 'mode']),
+  drafts: new Set(['batch', 'mock', 'mode']),
+  'link-payload': new Set(['batch', 'source-id', 'goofish-product-id', 'mock', 'mode']),
+  status: new Set(['batch', 'mock', 'mode']),
+  'censor-prepare': new Set(['batch', 'source-ids', 'all', 'mock']),
+  'censor-upload': new Set(['batch', 'source-ids', 'reviewed', 'mock']),
+  'censor-skip': new Set(['batch', 'source-id', 'reason', 'mock']),
 };
 
 function parseArgs(argv) {
@@ -118,7 +123,23 @@ function pruneUnapprovedDraftFiles(draftsDir, activeApprovedIds) {
   }
 }
 
-function evaluateApprovedRow(sid, row, prod, prevState, syncedState, genMap, common, cfg, lists) {
+function resolveBatchSaleMode(paths, cfg, opts = {}) {
+  if (opts.mode !== undefined) return assertSaleMode(opts.mode, '--mode');
+  const meta = readBatchMeta(paths.batchMeta);
+  if (meta?.sale_mode) return assertSaleMode(meta.sale_mode, 'batch-meta.json sale_mode');
+  return cfg.defaultSaleMode;
+}
+
+function summarizeCensorCounts(products, genMap, censoredMap, cfg) {
+  const counts = { not_needed: 0, pending_censor: 0, censored_uploaded: 0, censor_skipped: 0 };
+  for (const p of products) {
+    const imgState = resolveEffectiveImages(p, genMap.get(p.source_id), censoredMap.items[p.source_id], cfg);
+    counts[imgState.censorStatus] = (counts[imgState.censorStatus] || 0) + 1;
+  }
+  return counts;
+}
+
+function evaluateApprovedRow(sid, row, prod, prevState, syncedState, genMap, censoredMap, common, cfg, lists) {
   const prevBase = prevState.items?.[sid]?.baseline || null;
   const staleErrors = [];
 
@@ -130,13 +151,15 @@ function evaluateApprovedRow(sid, row, prod, prevState, syncedState, genMap, com
     staleErrors.push('该商品尚未完成有效文案生成（或生成状态为 failed），请重新生成后执行 export 复核');
   }
 
-  if (prod && prevBase) {
+  const imgState = prod ? resolveEffectiveImages(prod, g, censoredMap.items[sid], cfg) : null;
+
+  if (prod && prevBase && imgState) {
     if (String(prevBase.project_id ?? '') !== String(prod.project_id ?? '')) {
       staleErrors.push('货源所属项目 project_id 已变更，请先执行 export 并重新确认批准');
     }
-    const curImages = prod.image_urls.slice(0, cfg.maxListingImages).join('|');
+    const curImages = imgState.freshImages.join('|');
     if (prevBase.images !== curImages) {
-      staleErrors.push('货源图片已在 fetch 中更新，请先执行 export 并重新确认批准');
+      staleErrors.push('商品有效图片（货源原图或打码登记图）已更新，请先执行 export 并重新确认批准');
     }
     const curTitle1 = g?.copy?.titles[0]?.text || '';
     const curContent = g?.copy ? assembleContent(g.copy.body, common, g.copy.hashtags) : '';
@@ -148,7 +171,10 @@ function evaluateApprovedRow(sid, row, prod, prevState, syncedState, genMap, com
     }
   }
 
-  const built = buildDraft(row, prod, cfg, lists);
+  const built = buildDraft(row, prod, cfg, lists, {
+    allowedImageUrls: imgState?.allowedImageUrls,
+    censorStatus: imgState?.censorStatus,
+  });
   return { errors: [...staleErrors, ...built.errors], built };
 }
 
@@ -167,16 +193,24 @@ function canonicalDraftSignature(d) {
 
 async function cmdFetch(cfg, opts) {
   const projectId = opts.project !== undefined ? assertSafeId(opts.project, 'project') : null;
-  const batch = opts.batch ? assertSafeId(opts.batch, '批次名') : (projectId ? `project-${projectId}` : 'default');
-  if (projectId == null && !opts.fixture) throw new Error('fetch 需要指定 --project <项目ID> 或 --fixture <样例JSON>');
+  const sourceIds = opts['source-ids'] !== undefined ? parseSourceIdsSpec(opts['source-ids']) : null;
+  if (projectId == null && !sourceIds && !opts.fixture) {
+    throw new Error('fetch 需要指定 --project <项目ID>、--source-ids <ID或区间> 或 --fixture <样例JSON>');
+  }
+  const defaultBatch = sourceIds
+    ? (sourceIds.length === 1 ? `id-${sourceIds[0]}` : `ids-${sourceIds[0]}-${sourceIds[sourceIds.length - 1]}`)
+    : (projectId ? `project-${projectId}` : 'default');
+  const batch = opts.batch ? assertSafeId(opts.batch, '批次名') : defaultBatch;
   const paths = batchPaths(cfg, batch);
+  const saleMode = resolveBatchSaleMode(paths, cfg, opts);
   const limit = parsePositiveLimit(opts.limit);
   const start = Date.now();
-  let products = await fetchProducts(cfg, { projectId, fixturePath: opts.fixture ?? null, limit });
+  let products = await fetchProducts(cfg, { projectId, sourceIds, fixturePath: opts.fixture ?? null, limit });
   if (!opts['skip-enrich']) products = await enrichAll(products, paths.cache, cfg);
   writeJsonl(paths.products, products);
+  writeBatchMeta(paths.batchMeta, { sale_mode: saleMode, project_id: projectId, source_ids: sourceIds });
   return {
-    ok: true, action: 'fetch', batch, count: products.length,
+    ok: true, action: 'fetch', batch, sale_mode: saleMode, count: products.length,
     downloaded_images: products.reduce((n, p) => n + p.local_images.length, 0),
     with_excerpt: products.filter(p => p.official_excerpt).length,
     enrich_warnings: products.filter(p => p.enrich_errors.length).length,
@@ -187,11 +221,12 @@ async function cmdFetch(cfg, opts) {
 
 async function cmdCheck(cfg, opts) {
   const raw = await readJsonInput(opts.input);
+  const saleMode = opts.mode !== undefined ? assertSaleMode(opts.mode, '--mode') : cfg.defaultSaleMode;
   const lists = loadWordLists(ROOT);
-  const commonText = loadCommonTemplate(ROOT);
-  const res = checkCopy(raw, cfg, lists, { commonText });
+  const commonText = loadCommonTemplate(ROOT, saleMode);
+  const res = checkCopy(raw, cfg, lists, { commonText, saleMode });
   if (res.violations.length > 0) process.exitCode = 1;
-  return { ok: res.violations.length === 0, status: res.status, violations: res.violations, warnings: res.warnings, copy: res.copy };
+  return { ok: res.violations.length === 0, status: res.status, sale_mode: saleMode, violations: res.violations, warnings: res.warnings, copy: res.copy };
 }
 
 function cmdExport(cfg, opts) {
@@ -202,18 +237,21 @@ function cmdExport(cfg, opts) {
   if (!products.length) throw new Error(`批次 ${opts.batch} 尚无商品数据，请先执行 fetch`);
   assertUniqueProducts(products);
 
+  const saleMode = resolveBatchSaleMode(paths, cfg, opts);
   const genMap = readGenResults(paths.activeGen);
-  const common = loadCommonTemplate(ROOT);
+  const censoredMap = readCensoredMap(paths.activeCensoredMap);
+  const common = loadCommonTemplate(ROOT, saleMode);
 
   const fallbackBaselines = {};
   for (const p of products) {
     const g = genMap.get(p.source_id);
     const copy = g && g.status !== 'failed' ? (g.copy || null) : null;
+    const imgState = resolveEffectiveImages(p, g, censoredMap.items[p.source_id], cfg);
     fallbackBaselines[p.source_id] = {
       project_id: p.project_id,
       title_1: copy?.titles[0]?.text || '',
       content: copy ? assembleContent(copy.body, common, copy.hashtags) : '',
-      images: p.image_urls.slice(0, cfg.maxListingImages).join('|'),
+      images: imgState.freshImages.join('|'),
     };
   }
 
@@ -228,15 +266,16 @@ function cmdExport(cfg, opts) {
     const g = genMap.get(p.source_id);
     const hasUsableGen = Boolean(g && g.status !== 'failed' && g.copy);
     const copy = hasUsableGen ? g.copy : null;
+    const imgState = resolveEffectiveImages(p, g, censoredMap.items[p.source_id], cfg);
     const freshTitle1 = copy?.titles[0]?.text || '';
     const freshContent = copy ? assembleContent(copy.body, common, copy.hashtags) : '';
-    const freshImages = p.image_urls.slice(0, cfg.maxListingImages).join('|');
-    const allowedImgSet = new Set(p.image_urls || []);
+    const freshImages = imgState.freshImages.join('|');
+    const allowedImgSet = new Set(imgState.allowedImageUrls);
 
     const prevEntry = state.items[p.source_id] || { baseline: null, human: {}, approval_lock: null };
     const human = { ...(prevEntry.human || {}) };
 
-    // 若货源远程图片发生变更，或手改图片包含不属于当前货源/超限的 URL，则重置为最新货源图片
+    // 若货源远程图片或打码图映射发生变更，或手改图片包含不在允许集合/超限的 URL，则重置为最新有效图片
     if (prevEntry.baseline && prevEntry.baseline.images !== freshImages) {
       human.images = null;
     } else if (human.images != null) {
@@ -256,6 +295,7 @@ function cmdExport(cfg, opts) {
     if (approve === 'Y') {
       const lock = prevEntry.approval_lock;
       const unchanged = hasUsableGen
+        && imgState.censorStatus !== 'pending_censor'
         && lock
         && lock.project_id === p.project_id
         && lock.final_title === effectiveTitle
@@ -265,9 +305,11 @@ function cmdExport(cfg, opts) {
         approve = '';
         human.approve = '';
         invalidatedApprovals++;
-        reapprovalNote = hasUsableGen
-          ? '[需重审：上游图片或生成文案已变更]'
-          : '[需重审：生成结果缺失或失败]';
+        reapprovalNote = !hasUsableGen
+          ? '[需重审：生成结果缺失或失败]'
+          : (imgState.censorStatus === 'pending_censor'
+              ? '[需重审：商品待打码或上游换图导致旧打码图失效]'
+              : '[需重审：上游图片、模板或生成文案已变更]');
       }
     }
 
@@ -284,7 +326,8 @@ function cmdExport(cfg, opts) {
     const allKw = copy ? [...copy.keywords.core, ...copy.keywords.slang, ...copy.keywords.longtail].join(' | ') : '';
     const baseStatus = g?.status || 'pending';
     const rowStatus = reapprovalNote && baseStatus === 'ok' ? 'needs_review' : baseStatus;
-    const uncertainList = [reapprovalNote, ...(copy?.uncertain_points || [])].filter(Boolean);
+    const staleCensorNote = imgState.staleCensor ? '[需重打码：上游货源图片已更新，旧打码图已失效]' : '';
+    const uncertainList = [reapprovalNote, staleCensorNote, ...(copy?.uncertain_points || [])].filter(Boolean);
     const riskItems = [
       ...(copy?.risk_flags || []),
       ...((g?.check?.violations || []).map(v => `[${v.code}] ${v.field}: ${v.detail}`)),
@@ -297,6 +340,8 @@ function cmdExport(cfg, opts) {
       name: p.name,
       status: rowStatus,
       risk_flags: [...new Set(riskItems)].join(' | '),
+      censor_status: imgState.censorStatus,
+      censor_reason: copy?.censor_reason || '',
       title_1: freshTitle1,
       title_2: copy?.titles[1]?.text || '',
       title_3: copy?.titles[2]?.text || '',
@@ -323,8 +368,9 @@ function cmdExport(cfg, opts) {
   pruneUnapprovedDraftFiles(paths.activeDrafts, activeApprovedIds);
 
   return {
-    ok: true, action: 'export', batch: opts.batch, mock,
+    ok: true, action: 'export', batch: opts.batch, mock, sale_mode: saleMode,
     counts: summarizeCounts(products, genMap),
+    censor_counts: summarizeCensorCounts(products, genMap, censoredMap, cfg),
     invalidated_approvals: invalidatedApprovals,
     review_csv: paths.activeReview,
   };
@@ -356,15 +402,17 @@ async function cmdDrafts(cfg, opts) {
     };
   }
 
+  const saleMode = resolveBatchSaleMode(paths, cfg, opts);
   const genMap = readGenResults(paths.activeGen);
-  const common = loadCommonTemplate(ROOT);
+  const censoredMap = readCensoredMap(paths.activeCensoredMap);
+  const common = loadCommonTemplate(ROOT, saleMode);
   const lists = loadWordLists(ROOT);
   const passed = [], rejected = [], stagedPayloads = [];
 
   for (const row of approved) {
     const sid = assertSafeId(row.source_id, 'CSV source_id');
     const prod = products.get(sid);
-    const { errors, built } = evaluateApprovedRow(sid, row, prod, prevState, syncedState, genMap, common, cfg, lists);
+    const { errors, built } = evaluateApprovedRow(sid, row, prod, prevState, syncedState, genMap, censoredMap, common, cfg, lists);
     if (errors.length) {
       rejected.push({ source_id: sid, name: row.name, errors });
       continue;
@@ -434,10 +482,12 @@ async function cmdLinkPayload(cfg, opts) {
 
   const prevState = readReviewState(paths.activeReviewState);
   const syncedState = syncCsvIntoReviewState(rows, prevState);
+  const saleMode = resolveBatchSaleMode(paths, cfg, opts);
   const genMap = readGenResults(paths.activeGen);
-  const common = loadCommonTemplate(ROOT);
+  const censoredMap = readCensoredMap(paths.activeCensoredMap);
+  const common = loadCommonTemplate(ROOT, saleMode);
   const lists = loadWordLists(ROOT);
-  const { errors, built } = evaluateApprovedRow(sid, row, prod, prevState, syncedState, genMap, common, cfg, lists);
+  const { errors, built } = evaluateApprovedRow(sid, row, prod, prevState, syncedState, genMap, censoredMap, common, cfg, lists);
   if (errors.length) {
     throw new Error(`货源 ${sid} 的草稿已过期或失效：${errors.join('；')}`);
   }
@@ -463,12 +513,206 @@ async function cmdLinkPayload(cfg, opts) {
   return { ok: true, action: 'link-payload', batch: opts.batch, mock, source_id: sid, link_file: linkFile, payload: verified };
 }
 
+function readCensorManifest(path) {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) return { version: 1, items: {} };
+  if (st.isSymbolicLink() || !st.isFile()) throw new Error(`打码清单文件非法或为符号链接: ${path}`);
+  const parsed = JSON.parse(readFileSync(path, 'utf8'));
+  return {
+    version: 1,
+    items: parsed?.items && typeof parsed.items === 'object' && !Array.isArray(parsed.items) ? parsed.items : {},
+  };
+}
+
+async function cmdCensorPrepare(cfg, opts) {
+  if (!opts.batch) throw new Error('censor-prepare 需要 --batch <批次名>');
+  const mock = Boolean(opts.mock);
+  const paths = batchPaths(cfg, opts.batch, { mock });
+  const productsList = readJsonl(paths.products);
+  if (!productsList.length) throw new Error(`批次 ${opts.batch} 尚无商品数据，请先执行 fetch`);
+  const productsById = assertUniqueProducts(productsList);
+
+  const genMap = readGenResults(paths.activeGen);
+  const censoredMap = readCensoredMap(paths.activeCensoredMap);
+  const manifest = readCensorManifest(paths.activeCensorManifest);
+
+  let targets;
+  if (opts['source-ids']) {
+    const ids = parseSourceIdsSpec(opts['source-ids']);
+    const missing = ids.filter(id => !productsById.has(id));
+    if (missing.length) throw new Error(`批次 ${opts.batch} 中不存在以下 source_id：${missing.join(', ')}`);
+    targets = ids.map(id => productsById.get(id));
+  } else if (opts.all) {
+    targets = productsList;
+  } else {
+    targets = productsList.filter(p =>
+      resolveEffectiveImages(p, genMap.get(p.source_id), censoredMap.items[p.source_id], cfg).censorStatus === 'pending_censor'
+    );
+  }
+
+  const prepared = [];
+  for (const prod of targets) {
+    const sid = prod.source_id;
+    const expectedUrls = (prod.image_urls || []).slice(0, cfg.maxListingImages);
+    if (!expectedUrls.length) throw new Error(`货源 ${sid} 没有任何图片 URL，无法准备打码`);
+
+    const existingSafe = (prod.local_images || []).filter(p => isSafeLocalImage(p, paths.cache));
+    let localFiles = existingSafe;
+    if (localFiles.length < expectedUrls.length) {
+      const ensured = await ensureListingImagesCached(prod, paths.cache, cfg);
+      if (ensured.errors.length || ensured.local_images.length < expectedUrls.length) {
+        throw new Error(`货源 ${sid} 补齐拟上架原图失败：${ensured.errors.join('；')}`);
+      }
+      localFiles = ensured.local_images;
+    } else {
+      localFiles = localFiles.slice(0, expectedUrls.length);
+    }
+
+    const itemInputDir = safeChildPath(paths.censorInput, sid, '打码商品输入目录');
+    const stagedNames = [];
+    await replaceDirAtomic(itemInputDir, async stagingDir => {
+      for (let i = 0; i < localFiles.length; i++) {
+        const ext = (extname(localFiles[i]) || '.jpg').toLowerCase();
+        const fileName = `${String(i).padStart(2, '0')}${ext}`;
+        const dest = safeChildPath(stagingDir, fileName, '待打码图片');
+        writeFileAtomic(dest, readFileSync(localFiles[i]));
+        stagedNames.push(fileName);
+      }
+    });
+
+    manifest.items[sid] = {
+      source_image_urls: prod.image_urls,
+      files: stagedNames,
+      staged_at: new Date().toISOString(),
+    };
+    prepared.push({ source_id: sid, name: prod.name, files: stagedNames, dir: itemInputDir });
+  }
+
+  writeFileAtomic(paths.activeCensorManifest, JSON.stringify(manifest, null, 2) + '\n');
+  return {
+    ok: true, action: 'censor-prepare', batch: opts.batch, mock,
+    prepared_count: prepared.length,
+    censor_input: paths.censorInput,
+    censored_dir: paths.censoredDir,
+    censored_review: paths.censoredReview,
+    items: prepared,
+  };
+}
+
+async function cmdCensorUpload(cfg, opts) {
+  if (!opts.batch) throw new Error('censor-upload 需要 --batch <批次名>');
+  if (!opts.reviewed) {
+    throw new Error('censor-upload 必须显式传入 --reviewed，以确认已按 image-censor 逐张红网格复查补框无漏遮');
+  }
+  const mock = Boolean(opts.mock);
+  const paths = batchPaths(cfg, opts.batch, { mock });
+  const productsList = readJsonl(paths.products);
+  if (!productsList.length) throw new Error(`批次 ${opts.batch} 尚无商品数据，请先执行 fetch`);
+  const productsById = assertUniqueProducts(productsList);
+
+  const manifest = readCensorManifest(paths.activeCensorManifest);
+  const censoredMap = readCensoredMap(paths.activeCensoredMap);
+
+  const targetIds = opts['source-ids']
+    ? parseSourceIdsSpec(opts['source-ids'])
+    : Object.keys(manifest.items).filter(sid => productsById.has(sid));
+  if (!targetIds.length) {
+    throw new Error(`批次 ${opts.batch} 尚无待上传的打码清单，请先执行 censor-prepare`);
+  }
+
+  const perItemPlans = [];
+  const flatLocalPaths = [];
+  for (const sid of targetIds) {
+    const prod = productsById.get(sid);
+    if (!prod) throw new Error(`货源 ${sid} 不在当前批次 products.jsonl 中`);
+    const entry = manifest.items[sid];
+    if (!entry || !Array.isArray(entry.files) || !entry.files.length) {
+      throw new Error(`货源 ${sid} 未在打码清单中，请先执行 censor-prepare`);
+    }
+    const sameSrc = Array.isArray(entry.source_image_urls)
+      && entry.source_image_urls.length === prod.image_urls.length
+      && entry.source_image_urls.every((u, i) => u === prod.image_urls[i]);
+    if (!sameSrc) {
+      throw new Error(`货源 ${sid} 的上游图片已在 fetch 中变更，旧打码图已失效，请重新执行 censor-prepare 与打码复查`);
+    }
+
+    const itemOutDir = safeChildPath(paths.censoredDir, sid, '打码输出商品目录');
+    const startIdx = flatLocalPaths.length;
+    for (const fileName of entry.files) {
+      const full = safeChildPath(itemOutDir, fileName, '打码输出图片');
+      const st = lstatSync(full, { throwIfNoEntry: false });
+      if (!st || st.isSymbolicLink() || !st.isFile() || st.size <= 0) {
+        throw new Error(`未找到已打码图片 ${full}，请先运行 image-censor 输出至 ${paths.censoredDir}`);
+      }
+      flatLocalPaths.push(full);
+    }
+    perItemPlans.push({ sid, prod, files: entry.files, startIdx, count: entry.files.length });
+  }
+
+  const uploaded = await uploadCensoredImages(cfg, flatLocalPaths);
+  const now = new Date().toISOString();
+  const uploadedItems = [];
+  for (const plan of perItemPlans) {
+    const slice = uploaded.items.slice(plan.startIdx, plan.startIdx + plan.count);
+    const urls = slice.map(x => x.url);
+    const hosts = slice.map(x => x.host);
+    censoredMap.items[plan.sid] = {
+      source_image_urls: plan.prod.image_urls,
+      local_files: plan.files,
+      reviewed: true,
+      skipped: false,
+      uploaded_urls: urls,
+      hosts,
+      updated_at: now,
+    };
+    uploadedItems.push({ source_id: plan.sid, uploaded_urls: urls, hosts });
+  }
+
+  writeCensoredMap(paths.activeCensoredMap, censoredMap);
+  return {
+    ok: true, action: 'censor-upload', batch: opts.batch, mock,
+    uploaded_items: uploadedItems.length,
+    total_files: flatLocalPaths.length,
+    unique_uploaded: uploaded.unique_uploaded,
+    censored_map: paths.activeCensoredMap,
+    items: uploadedItems,
+  };
+}
+
+function cmdCensorSkip(cfg, opts) {
+  if (!opts.batch || !opts['source-id']) {
+    throw new Error('censor-skip 需要 --batch <批次名> --source-id <货源ID>');
+  }
+  const mock = Boolean(opts.mock);
+  const paths = batchPaths(cfg, opts.batch, { mock });
+  const productsList = readJsonl(paths.products);
+  if (!productsList.length) throw new Error(`批次 ${opts.batch} 尚无商品数据，请先执行 fetch`);
+  const productsById = assertUniqueProducts(productsList);
+  const sid = assertSafeId(opts['source-id'], 'source-id');
+  const prod = productsById.get(sid);
+  if (!prod) throw new Error(`货源 ${sid} 不在当前批次 products.jsonl 中`);
+
+  const censoredMap = readCensoredMap(paths.activeCensoredMap);
+  censoredMap.items[sid] = {
+    source_image_urls: prod.image_urls,
+    reviewed: false,
+    skipped: true,
+    skip_reason: String(opts.reason || '人工确认无需打码').trim(),
+    uploaded_urls: [],
+    updated_at: new Date().toISOString(),
+  };
+  writeCensoredMap(paths.activeCensoredMap, censoredMap);
+  return { ok: true, action: 'censor-skip', batch: opts.batch, mock, source_id: sid, censored_map: paths.activeCensoredMap };
+}
+
 function cmdStatus(cfg, opts) {
   if (!opts.batch) throw new Error('status 需要 --batch <批次名>');
   const mock = Boolean(opts.mock);
   const paths = batchPaths(cfg, opts.batch, { mock });
   const products = readJsonl(paths.products);
+  const saleMode = resolveBatchSaleMode(paths, cfg, opts);
   const genMap = readGenResults(paths.activeGen);
+  const censoredMap = readCensoredMap(paths.activeCensoredMap);
   const reviewRows = readReviewCsv(paths.activeReview);
   const approved = reviewRows.filter(r => isApprovedFlag(r.approve)).length;
   const draftFiles = existsSync(paths.activeDrafts)
@@ -477,8 +721,9 @@ function cmdStatus(cfg, opts) {
       ).length
     : 0;
   return {
-    ok: true, action: 'status', batch: opts.batch, mock,
+    ok: true, action: 'status', batch: opts.batch, mock, sale_mode: saleMode,
     counts: summarizeCounts(products, genMap),
+    censor_counts: summarizeCensorCounts(products, genMap, censoredMap, cfg),
     review_rows: reviewRows.length,
     approved_rows: approved,
     draft_files: draftFiles,
@@ -490,18 +735,31 @@ async function main() {
   if (cmd === 'help') {
     process.stdout.write(JSON.stringify({
       usage: [
-        'node cli.mjs fetch        --batch <name> (--project <id> | --fixture <json>) [--limit <n>] [--skip-enrich]',
-        'node cli.mjs check        --input <copy.json | ->',
-        'node cli.mjs export       --batch <name> [--overwrite] [--mock]',
-        'node cli.mjs drafts       --batch <name> [--mock]',
-        'node cli.mjs link-payload --batch <name> --source-id <sid> --goofish-product-id <gid> [--mock]',
-        'node cli.mjs status       --batch <name> [--mock]',
+        'node cli.mjs fetch          --batch <name> (--project <id> | --source-ids <spec> | --fixture <json>) [--mode spot|preorder] [--limit <n>] [--skip-enrich]',
+        'node cli.mjs check          --input <copy.json | -> [--mode spot|preorder]',
+        'node cli.mjs censor-prepare --batch <name> [--source-ids <spec>] [--all] [--mock]',
+        'node cli.mjs censor-upload  --batch <name> [--source-ids <spec>] --reviewed [--mock]',
+        'node cli.mjs censor-skip    --batch <name> --source-id <sid> [--reason <text>] [--mock]',
+        'node cli.mjs export         --batch <name> [--mode spot|preorder] [--overwrite] [--mock]',
+        'node cli.mjs drafts         --batch <name> [--mode spot|preorder] [--mock]',
+        'node cli.mjs link-payload   --batch <name> --source-id <sid> --goofish-product-id <gid> [--mode spot|preorder] [--mock]',
+        'node cli.mjs status         --batch <name> [--mode spot|preorder] [--mock]',
       ],
     }, null, 2) + '\n');
     return;
   }
   const cfg = loadConfig();
-  const handlers = { fetch: cmdFetch, check: cmdCheck, export: cmdExport, drafts: cmdDrafts, 'link-payload': cmdLinkPayload, status: cmdStatus };
+  const handlers = {
+    fetch: cmdFetch,
+    check: cmdCheck,
+    'censor-prepare': cmdCensorPrepare,
+    'censor-upload': cmdCensorUpload,
+    'censor-skip': cmdCensorSkip,
+    export: cmdExport,
+    drafts: cmdDrafts,
+    'link-payload': cmdLinkPayload,
+    status: cmdStatus,
+  };
   if (!handlers[cmd]) throw new Error(`未知子命令：${cmd}`);
   const result = await handlers[cmd](cfg, opts);
   process.stdout.write(JSON.stringify(result, null, 2) + '\n');
